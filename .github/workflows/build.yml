@@ -113,36 +113,39 @@ jobs:
 
           # Match the config order from LineageOS's sm8350-common and haydn BoardConfig.
           KCONFIG_DIR=arch/arm64/configs/vendor
+          # LineageOS uses O=; Kbuild then supplies per-source include paths for trace headers.
+          BUILD_OUT="$GITHUB_WORKSPACE/kernel-out"
           export TARGET_PRODUCT=haydn
-          cp "$KCONFIG_DIR/lahaina-qgki_defconfig" .config || fail 'base config missing'
-          make -j1 olddefconfig 2>&1 | tail -10 || fail 'base olddefconfig failed'
+          mkdir -p "$BUILD_OUT" || fail 'cannot create kernel output directory'
+          cp "$KCONFIG_DIR/lahaina-qgki_defconfig" "$BUILD_OUT/.config" || fail 'base config missing'
+          make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail 'base olddefconfig failed'
           for fragment in debugfs.config xiaomi_QGKI.config haydn_QGKI.config; do
-            cat "$KCONFIG_DIR/$fragment" >> .config || fail "cannot read $fragment"
-            make -j1 olddefconfig 2>&1 | tail -10 || fail "olddefconfig failed after $fragment"
+            cat "$KCONFIG_DIR/$fragment" >> "$BUILD_OUT/.config" || fail "cannot read $fragment"
+            make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail "olddefconfig failed after $fragment"
           done
-          cat "$GITHUB_WORKSPACE/config/haydn_QGKI.config.append" >> .config || fail 'cannot read BakaSU fragment'
+          cat "$GITHUB_WORKSPACE/config/haydn_QGKI.config.append" >> "$BUILD_OUT/.config" || fail 'cannot read BakaSU fragment'
 
           echo "########## STEP scripts/config ##########"
           SC=scripts/config
           [ -x "$SC" ] || fail 'scripts/config missing'
-          $SC --file .config --disable KSU_TRACEPOINT_HOOK --enable KSU \
+          $SC --file "$BUILD_OUT/.config" --disable KSU_TRACEPOINT_HOOK --enable KSU \
               --enable KSU_MANUAL_HOOK --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
               --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
               --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
               --disable KSU_SUSFS --disable CC_WERROR || fail 'scripts/config failed'
 
           echo "########## STEP olddefconfig ##########"
-          make -j1 olddefconfig 2>&1 | tail -10 || fail 'olddefconfig failed'
-          [ -f .config ] || fail 'no .config after olddefconfig'
+          make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail 'olddefconfig failed'
+          [ -f "$BUILD_OUT/.config" ] || fail 'no .config after olddefconfig'
 
           echo '########## STEP verify config ##########'
           for sym in KSU KSU_MANUAL_HOOK KALLSYMS_ALL COMPAT \
                      KSU_MANUAL_HOOK_AUTO_INPUT_HOOK KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
                      KSU_MANUAL_HOOK_AUTO_INITRC_HOOK; do
-            grep -qx "CONFIG_${sym}=y" .config || fail "CONFIG_${sym} disabled"
+            grep -qx "CONFIG_${sym}=y" "$BUILD_OUT/.config" || fail "CONFIG_${sym} disabled"
           done
           for sym in KSU_SUSFS KSU_TRACEPOINT_HOOK CC_WERROR; do
-            if grep -Eq "^CONFIG_${sym}=[ym]$" .config; then fail "CONFIG_${sym} enabled"; fi
+            if grep -Eq "^CONFIG_${sym}=[ym]$" "$BUILD_OUT/.config"; then fail "CONFIG_${sym} enabled"; fi
           done
 
           echo "########## STEP memory ##########"
@@ -155,7 +158,7 @@ jobs:
           # 15GB runner 跑带 KSU+SUSFS 的 5.4 内核，-j1 最稳
           # Preserve the make status so the failure diagnostics below can run.
           set -o pipefail
-          make -j1 WERROR=0 Image 2>&1 | tee /tmp/build.log | tail -100
+          make O="$BUILD_OUT" -j1 WERROR=0 Image 2>&1 | tee /tmp/build.log | tail -100
           RC=${PIPESTATUS[0]}
           echo "###########################"
           echo "### make exit: $RC"
@@ -174,13 +177,13 @@ jobs:
           fi
 
           echo "########## SUCCESS ##########"
-          ls -la arch/arm64/boot/Image || fail "Image not produced"
+          test -s "$BUILD_OUT/arch/arm64/boot/Image" || fail 'Image not produced'
 
       - name: Stage build artifacts
         run: |
           mkdir -p out
-          cp kernel/arch/arm64/boot/Image out/Image
-          cp kernel/.config out/config.txt
+          cp kernel-out/arch/arm64/boot/Image out/Image
+          cp kernel-out/.config out/config.txt
           {
             printf 'kernel='; git -C kernel rev-parse HEAD
             printf 'bakasu='; git -C kernel/KernelSU rev-parse HEAD
