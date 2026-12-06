@@ -45,13 +45,18 @@ jobs:
         run: |
           set -e
           cd $HOME
-          # clang r416183b = Android 12 / 5.4 era, matches build.config
           git clone --depth 1 \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
             prebuilt-clang
-          ls prebuilt-clang | grep clang-r | head
-          CLANG_DIR=$(ls -d $HOME/prebuilt-clang/clang-r* | tail -1)
+          echo "--- available clang ---"
+          ls -d $HOME/prebuilt-clang/clang-r* | head -20
+          CLANG_DIR=$(ls -d $HOME/prebuilt-clang/clang-r* | sort -V | tail -1)
+          echo "picked: $CLANG_DIR"
+          test -x "$CLANG_DIR/bin/clang" || { echo "::error::clang not at $CLANG_DIR"; exit 1; }
+          # lld must exist too
+          test -x "$CLANG_DIR/bin/ld.lld" || echo "::warning::ld.lld missing in $CLANG_DIR"
           echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
+          echo "$CLANG_DIR/bin" >> $GITHUB_PATH
           $CLANG_DIR/bin/clang --version | head -2
 
       - name: Clone kernel
@@ -127,24 +132,34 @@ jobs:
           cd $GITHUB_WORKSPACE/kernel
           export ARCH=arm64
           export SUBARCH=arm64
-          export PATH=$CLANG_DIR/bin:$PATH
+          export PATH="$CLANG_DIR/bin:$PATH"
           export CC=clang
+          export LD=ld.lld
+          export AR=llvm-ar
+          export NM=llvm-nm
+          export OBJCOPY=llvm-objcopy
+          export OBJDUMP=llvm-objdump
+          export STRIP=llvm-strip
           export LLVM=1
           export LLVM_IAS=1
 
-          # 1. base defconfig
+          echo "=== toolchain ==="
+          which clang ld.lld llvm-ar
+          clang --version | head -1
+          ld.lld --version | head -1
+
+          echo "=== defconfig ==="
           make -j$(nproc) gki_defconfig
-          # 2. merge vendor fragment
           ./scripts/kconfig/merge_config.sh -m .config \
             arch/arm64/configs/vendor/haydn_QGKI.config
           make -j$(nproc) olddefconfig
 
-          echo "--- KSU/SUSFS config ---"
-          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS' .config | head -20
+          echo "=== KSU/SUSFS config ==="
+          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS' .config | head -25
 
-          # 3. build
-          make -j$(nproc) Image.gz 2>&1 | tail -30
-          ls -la arch/arm64/boot/Image* arch/arm64/boot/dts/vendor 2>/dev/null | head
+          echo "=== compile ==="
+          make -j$(nproc) Image.gz 2>&1 | tail -40
+          ls -la arch/arm64/boot/Image*
 
       - name: Inject kernel into your boot image
         run: |
