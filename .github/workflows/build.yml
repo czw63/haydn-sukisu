@@ -200,37 +200,35 @@ jobs:
           tail -20 "$CFG"
 
       - name: Build kernel
+        shell: bash
         run: |
-          # 注意：这里不能用 set -e，否则 make 失败会直接退出，
-          # 看不到任何错误详情。所有错误显式处理。
-          cd $GITHUB_WORKSPACE/kernel || exit 1
-          export ARCH=arm64
-          export SUBARCH=arm64
+          exec 2>&1
+          cd "$GITHUB_WORKSPACE/kernel" || exit 1
+          export ARCH=arm64 SUBARCH=arm64
           export PATH="$CLANG_DIR/bin:$PATH"
-          export CC=clang
-          export LD=ld.lld
-          export AR=llvm-ar
-          export NM=llvm-nm
-          export OBJCOPY=llvm-objcopy
-          export OBJDUMP=llvm-objdump
-          export STRIP=llvm-strip
-          export LLVM=1
-          export LLVM_IAS=1
+          export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+          export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+          export LLVM=1 LLVM_IAS=1
 
-          echo "=== toolchain ==="
-          which clang ld.lld llvm-ar
+          fail() { echo "::error::$*"; exit 1; }
+
+          echo "########## STEP toolchain ##########"
+          which clang ld.lld || fail "toolchain missing"
           clang --version | head -1
-          ld.lld --version | head -1
 
-          echo "=== defconfig ==="
-          make -j$(nproc) gki_defconfig
+          echo "########## STEP gki_defconfig ##########"
+          make -j4 gki_defconfig 2>&1 | tail -5
+          [ -f .config ] || fail "no .config after gki_defconfig"
 
+          echo "########## STEP merge fragment ##########"
           CFG=arch/arm64/configs/vendor/haydn_QGKI.config
+          [ -f "$CFG" ] || fail "fragment missing: $CFG"
           cat "$CFG" >> .config
 
-          # 用 scripts/config 精确设置 choice 块，避免重复写入造成冲突
+          echo "########## STEP scripts/config ##########"
           SC=scripts/config
-          # 先显式关闭 tracepoint（choice 只能有一个）
+          [ -x "$SC" ] || { make -j4 scripts >/dev/null 2>&1 || true; }
+          [ -x "$SC" ] || fail "scripts/config not built"
           $SC --file .config --disable KSU_TRACEPOINT_HOOK
           $SC --file .config --enable KSU
           $SC --file .config --enable KSU_MANUAL_HOOK
@@ -239,66 +237,35 @@ jobs:
           $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
           $SC --file .config --enable KSU_SUSFS
 
-          echo "=== after scripts/config ==="
-          grep -E 'CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_TRACEPOINT' .config | head
+          echo "########## STEP olddefconfig ##########"
+          make -j4 olddefconfig 2>&1 | tail -10
+          [ -f .config ] || fail "no .config after olddefconfig"
 
-          # 只跑一次 olddefconfig，之后不再覆盖
-          make -j$(nproc) olddefconfig
-
-          echo "=== KSU/SUSFS config (final) ==="
-          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS' .config | head -30
-
-          echo "=== assert critical symbols ==="
-          for pair in "KSU:CONFIG_KSU" "MANUAL_HOOK:CONFIG_KSU_MANUAL_HOOK" "SUSFS:CONFIG_KSU_SUSFS"; do
-            name="${pair%%:*}"
-            sym="${pair##*:}"
-            if grep -q "^${sym}=y" .config; then
-              echo "OK   ${sym}"
-            else
-              echo "::error::${sym} is not enabled"
-              exit 1
-            fi
+          echo "########## STEP verify config ##########"
+          for sym in CONFIG_KSU CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_SUSFS; do
+            grep -q "^${sym}=y" .config && echo "OK   ${sym}" || fail "${sym} disabled"
           done
-          echo "=== all asserts passed ==="
 
-          echo "=== memory info ==="
-          free -h
-          nproc
+          echo "########## STEP memory ##########"
+          free -h || true
 
-          echo "=== add swap ==="
-          free -h
-          SWAPF=/mnt/kbuild_swap
-          if swapon --show | grep -q .; then
-            echo "swap already active:"; swapon --show
-          else
-            sudo rm -f "$SWAPF" 2>/dev/null || true
-            sudo dd if=/dev/zero of="$SWAPF" bs=1M count=8192 status=none \
-              || echo "::warning::dd failed, continuing without new swap"
-            if [ -f "$SWAPF" ]; then
-              sudo chmod 600 "$SWAPF"
-              sudo mkswap "$SWAPF" >/dev/null 2>&1 || true
-              sudo swapon "$SWAPF" 2>/dev/null || echo "::warning::swapon failed"
-            fi
-          fi
-          free -h
-          swapon --show || true
+          echo "########## STEP build Image (serial, low memory) ##########"
+          set -o pipefail
+          make -j2 Image 2>&1 | tee /tmp/build.log | tail -80
+          RC=${PIPESTATUS[0]}
+          echo "### make exit: $RC"
 
-          echo "=== compile ==="
-          JOBS=${BUILD_JOBS:-2}
-          echo "building with -j$JOBS"
-          # 注意：不在这里 set -e，交给显式判断
-          make -j"$JOBS" Image > /tmp/build.log 2>&1
-          RC=$?
-          echo "make exit code: $RC"
           if [ "$RC" -ne 0 ]; then
-            echo "=== tail of build log ==="
-            tail -60 /tmp/build.log
-            echo "=== grep errors ==="
-            grep -nE "error:|Error [0-9]|No rule|fatal|Killed" /tmp/build.log | head -40 || echo "no explicit error line"
+            echo "########## FAILURE DETAIL ##########"
+            grep -nE "error:|Error [0-9]|fatal|Killed|undefined reference|No rule" /tmp/build.log | head -40 \
+              || echo "(no matching error line)"
+            echo "########## last 80 lines ##########"
+            tail -80 /tmp/build.log
             exit "$RC"
           fi
-          echo "=== build OK ==="
-          ls -la arch/arm64/boot/Image
+
+          echo "########## SUCCESS ##########"
+          ls -la arch/arm64/boot/Image || fail "Image not produced"
 
       - name: Inject kernel into your boot image
         run: |
