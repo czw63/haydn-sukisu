@@ -19,6 +19,14 @@
 
 ## 首次启动前
 
-只使用当前 LineageOS 版本匹配的原始 boot 镜像，保留原有 ramdisk。不触碰 `vendor_boot`。保留独立的原始 `boot_b` 备份并核验 SHA-256；先临时启动，核对设备、slot、系统启动和管理器状态，再决定是否永久刷入。临时启动不写 boot 分区，但此期间运行的内核仍可修改设备状态，不是零风险。
+只使用当前 LineageOS 版本匹配的原始 boot 镜像，保留原有 ramdisk。不触碰 `vendor_boot`。保留独立的原始 `boot_b` 备份并核验 SHA-256。
+
+用 [MagiskBoot](https://topjohnwu.github.io/Magisk/tools.html) 的 `unpack -n`／`repack -n` 保留压缩 ramdisk 字节。首次启动前，在主机上检查候选是否含原样的 CI `Image` 和原厂 ramdisk：
+
+```sh
+python scripts/verify-boot-v3.py boot_base.img Image candidate.img
+```
+
+这个检查不验证 AVB，也不证明可启动。先临时启动，核对设备、slot、系统启动和管理器状态，再决定是否永久刷入。临时启动不写 boot 分区，但此期间运行的内核仍可修改设备状态，不是零风险。
 
 旧构建和设备实验记录见 [HANDOFF.md](HANDOFF.md)。其中同时启用两种 Hook 模式的步骤已不适用于此基线。
