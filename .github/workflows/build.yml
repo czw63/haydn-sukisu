@@ -159,15 +159,39 @@ jobs:
 
           echo "=== defconfig ==="
           make -j$(nproc) gki_defconfig
-          ./scripts/kconfig/merge_config.sh -m .config \
-            arch/arm64/configs/vendor/haydn_QGKI.config
+
+          # fragment 直接 cat 进 .config（merge_config.sh 在 5.4 有时丢符号）
+          cat arch/arm64/configs/vendor/haydn_QGKI.config >> .config
+
+          # 解析依赖，但不要覆盖我们显式打开的关键项
           make -j$(nproc) olddefconfig
 
-          echo "=== KSU/SUSFS config ==="
-          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS' .config | head -25
+          # olddefconfig 可能因互斥把 MANUAL_HOOK 关掉 —— 强制回写后 olddefconfig 一次
+          CFG=arch/arm64/configs/vendor/haydn_QGKI.config
+          for i in 1 2 3; do
+            cat "$CFG" >> .config
+            make -j$(nproc) olddefconfig
+            if grep -q '^CONFIG_KSU_MANUAL_HOOK=y' .config; then
+              echo "MANUAL_HOOK enabled on pass $i"
+              break
+            fi
+            echo "pass $i: MANUAL_HOOK still off, retrying"
+          done
+
+          echo "=== KSU/SUSFS config (final) ==="
+          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS' .config | head -30
+
+          echo "=== assert critical symbols ==="
+          for sym in CONFIG_KSU CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_SUSFS; do
+            if grep -q "^${sym}=y" .config; then echo "OK  $sym"; else echo "FAIL $sym"; fi
+          done
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' .config || {
+            echo "::error::MANUAL_HOOK not enabled — KSU cannot build on 5.4"
+            exit 1
+          }
 
           echo "=== compile ==="
-          make -j$(nproc) Image.gz 2>&1 | tail -40
+          make -j$(nproc) Image 2>&1 | tail -50
           ls -la arch/arm64/boot/Image*
 
       - name: Inject kernel into your boot image
