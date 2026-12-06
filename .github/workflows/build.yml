@@ -133,25 +133,61 @@ jobs:
           K=KernelSU/kernel/Kconfig
           test -f "$K" || { echo "::error::Kconfig not found"; exit 1; }
 
-          echo "=== before ==="
-          grep -A3 'prompt "KernelSU Hooking Method"' "$K"
+          echo "=== original choice block ==="
+          sed -n '78,116p' "$K"
 
-          # 5.4 内核没有 GKI tracepoint，默认值必须改成 MANUAL_HOOK，
-          # 否则 choice 块总会选中 default（TRACEPOINT），MANUAL_HOOK 被丢弃
-          sed -i '/prompt "KernelSU Hooking Method"/,/^config KSU_TRACEPOINT_HOOK/ {
-            s/^[[:space:]]*default KSU_TRACEPOINT_HOOK[[:space:]]*$/	default KSU_MANUAL_HOOK/
-          }' "$K"
+          python3 - "$K" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          src = open(path).read()
 
-          echo "=== after ==="
-          grep -A3 'prompt "KernelSU Hooking Method"' "$K"
+          # ---- 修复 1: choice 的 default 改成 MANUAL_HOOK（5.4 无 tracepoint）----
+          src = src.replace('default KSU_TRACEPOINT_HOOK', 'default KSU_MANUAL_HOOK')
 
-          # 双重保险：TRACEPOINT 需要的 tracepoint 符号在 5.4 上不存在，
-          # 直接把它的 depends 改成不可能满足，强制只剩 MANUAL_HOOK
-          sed -i '/^config KSU_TRACEPOINT_HOOK$/,/^config KSU_MANUAL_HOOK$/ {
-            /^\s*bool "Tracepoint Syscall Redirect"/a\	depends on KSU_TRACEPOINT_AVAILABLE
-          }' "$K"
-          echo "=== tracepoint now gated ==="
-          grep -A5 '^config KSU_TRACEPOINT_HOOK' "$K"
+          # ---- 修复 2: 把 KSU_SUSFS 从 choice 块里移出来 ----
+          # 原结构： choice ... config KSU_TRACEPOINT_HOOK ... config KSU_MANUAL_HOOK ...
+          #                  config KSU_SUSFS ... endchoice
+          # KSU_SUSFS 在 choice 内会导致它与 MANUAL_HOOK 互斥，必须移到 endchoice 之后
+          susfs_block = re.compile(
+              r'(config KSU_SUSFS\n(?:[ \t]+.*\n|\n)*?)(?=endchoice)',
+              re.MULTILINE)
+          m = susfs_block.search(src)
+          if m:
+              block = m.group(1)
+              src = src[:m.start()] + src[m.end():]
+              # 去掉可能残留的空行，把块插到 endchoice 之后
+              src = src.replace('endchoice\n',
+                                'endchoice\n\n' + block.rstrip() + '\n', 1)
+              print('[+] moved KSU_SUSFS out of choice block')
+          else:
+              print('[!] KSU_SUSFS block not found in expected position')
+
+          # ---- 修复 3: tracepoint 需要 GKI2，5.4 不可用时直接门控掉 ----
+          src = src.replace(
+              '\tbool "Tracepoint Syscall Redirect"\n',
+              '\tbool "Tracepoint Syscall Redirect"\n\t\tdepends on KSU_GKI2_AVAILABLE\n', 1)
+
+          open(path, 'w').write(src)
+          print('[+] Kconfig patched')
+          PYEOF
+
+          echo "=== patched choice block ==="
+          sed -n '78,125p' "$K"
+
+          echo "=== verify KSU_SUSFS outside choice ==="
+          python3 - "$K" <<'PYEOF'
+          import sys
+          src = open(sys.argv[1]).read()
+          ci = src.find('choice')
+          ce = src.find('endchoice', ci)
+          si = src.find('config KSU_SUSFS')
+          mi = src.find('config KSU_MANUAL_HOOK')
+          print(f'choice@{ci} endchoice@{ce} MANUAL_HOOK@{mi} SUSFS@{si}')
+          assert ci < ce, 'choice block malformed'
+          assert mi > ci and mi < ce, 'MANUAL_HOOK should stay in choice'
+          assert si > ce, 'SUSFS must be OUTSIDE choice (after endchoice)'
+          print('[OK] MANUAL_HOOK inside choice, SUSFS outside')
+          PYEOF
 
       - name: Append device config
         run: |
