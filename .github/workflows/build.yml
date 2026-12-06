@@ -43,16 +43,16 @@ jobs:
         run: |
           set -e
           cd $HOME
-          # 不要 clone 整个 prebuilts 仓库（含数十个 clang 版本，几十 GB）
-          # 只取需要的单个版本：android-12 分支的 clang-r416183b（5.4 内核配套）
-          BRANCH=android-12.0.0_r1
-          VER=clang-r416183b
+          # Match the stock 23.2 boot image's embedded compiler ID.
+          BRANCH=android-16.0.0_r4
+          VER=clang-r563880c
           echo "fetching $VER from $BRANCH"
 
           git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
             prebuilt-clang
           cd prebuilt-clang
+          test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
           git sparse-checkout set "$VER"
           cd ..
 
@@ -63,7 +63,9 @@ jobs:
           test -x "$CLANG_DIR/bin/ld.lld" || { echo "::error::ld.lld missing"; exit 1; }
           echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
           echo "$CLANG_DIR/bin" >> $GITHUB_PATH
-          "$CLANG_DIR/bin/clang" --version | head -2
+          "$CLANG_DIR/bin/clang" --version > "$RUNNER_TEMP/clang-version.txt"
+          grep -F 'Android (14054515,' "$RUNNER_TEMP/clang-version.txt"
+          grep -F '5e96669f06077099aa41290cdb4c5e6fa0f59349' "$RUNNER_TEMP/clang-version.txt"
           du -sh "$CLANG_DIR"
 
       - name: Clone kernel
@@ -187,6 +189,8 @@ jobs:
           {
             printf 'kernel='; git -C kernel rev-parse HEAD
             printf 'bakasu='; git -C kernel/KernelSU rev-parse HEAD
+            printf 'clang_tree='; git -C "$HOME/prebuilt-clang" rev-parse HEAD
+            printf 'clang='; "$CLANG_DIR/bin/clang" --version | awk 'NR == 1 { print }'
           } > out/sources.txt
           (cd out && sha256sum Image config.txt sources.txt > SHA256SUMS)
 
