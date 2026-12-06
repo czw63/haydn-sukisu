@@ -201,8 +201,9 @@ jobs:
 
       - name: Build kernel
         run: |
-          set -e
-          cd $GITHUB_WORKSPACE/kernel
+          # 注意：这里不能用 set -e，否则 make 失败会直接退出，
+          # 看不到任何错误详情。所有错误显式处理。
+          cd $GITHUB_WORKSPACE/kernel || exit 1
           export ARCH=arm64
           export SUBARCH=arm64
           export PATH="$CLANG_DIR/bin:$PATH"
