@@ -1,0 +1,199 @@
+name: Build haydn kernel with ReSukiSU + SUSFS
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_ref:
+        description: 'ReSukiSU/BakaSU ref (branch/tag/commit)'
+        required: false
+        default: 'main'
+      susfs_ref:
+        description: 'susfs4ksu ref (tag/branch)'
+        required: false
+        default: 'master'
+      kernel_branch:
+        description: 'LineageOS kernel branch'
+        required: false
+        default: 'lineage-23.2'
+      with_susfs:
+        description: 'Enable SUSFS patch'
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            lz4 zstd cpio rsync git python3 python-is-python3 \
+            device-tree-compiler zip unzip curl ccache \
+            patch patchutils gperf liblz4-tool android-sdk-libsparse-utils
+
+      - name: Install Android NDK / clang toolchain
+        run: |
+          mkdir -p $HOME/toolchain
+          cd $HOME/toolchain
+          # AOSP prebuilt clang for android12-5.4 era kernels
+          git clone --depth 1 -b main \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            prebuilt-clang || true
+          ls prebuilt-clang | head
+
+      - name: Clone kernel source
+        run: |
+          cd $GITHUB_WORKSPACE
+          git clone --depth 1 -b ${{ inputs.kernel_branch }} \
+            https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git kernel
+          cd kernel
+          git log -1 --format='%H %s'
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
+
+      - name: Verify kernel version matches device (5.4.302)
+        run: |
+          cd $GITHUB_WORKSPACE/kernel
+          V=$(make -s kernelversion 2>/dev/null || echo "?")
+          echo "kernelversion: $V"
+          case "$V" in
+            5.4.302*) echo "OK: matches device 5.4.302-qgki" ;;
+            *) echo "::warning::kernel version $V differs from device 5.4.302" ;;
+          esac
+
+      - name: Integrate ReSukiSU / BakaSU
+        run: |
+          cd $GITHUB_WORKSPACE/kernel
+          # 官方 setup.sh 会 clone 到 ./KernelSU 并接入 Kbuild/Kconfig
+          if curl -fsSL -o /tmp/ksu-setup.sh \
+              "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/${{ inputs.ksu_ref }}/kernel/setup.sh"; then
+            echo "using ReSukiSU setup.sh"
+            bash /tmp/ksu-setup.sh
+          elif curl -fsSL -o /tmp/ksu-setup.sh \
+              "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ inputs.ksu_ref }}/kernel/setup.sh"; then
+            echo "using BakaSU setup.sh"
+            bash /tmp/ksu-setup.sh
+          else
+            echo "::error::cannot fetch setup.sh"
+            exit 1
+          fi
+          echo "--- KernelSU dir ---"
+          ls KernelSU | head
+
+      - name: Apply SUSFS patch (with malformed-patch fix)
+        if: ${{ inputs.with_susfs }}
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE/kernel
+          git clone --depth 1 "https://gitlab.com/simonpunk/susfs4ksu.git" susfs4ksu \
+            || git clone --depth 1 "https://gitlab.com/bcrtvkcs/susfs4ksu.git" susfs4ksu
+          echo "--- available patches ---"
+          ls susfs4ksu/kernel_patches/ | head -20
+
+          # 5.4 专用补丁
+          PATCH_FILE=$(ls susfs4ksu/kernel_patches/ | grep -iE '5\.4' | head -1 || true)
+          if [ -z "$PATCH_FILE" ]; then
+            echo "::error::no 5.4 patch found"
+            ls susfs4ksu/kernel_patches/
+            exit 1
+          fi
+          echo "using patch: $PATCH_FILE"
+
+          # 先补 fs/ 和 include/linux/ 的文件（gist 做法）
+          cp susfs4ksu/kernel_patches/fs/* fs/ 2>/dev/null || true
+          cp susfs4ksu/kernel_patches/include/linux/* include/linux/ 2>/dev/null || true
+
+          # dry-run 探测是否 malformed
+          if ! patch -p1 --dry-run < "susfs4ksu/kernel_patches/$PATCH_FILE" >/tmp/dry.log 2>&1; then
+            echo "::warning::dry-run failed, attempting rediff fix"
+            if command -v rediff >/dev/null; then
+              rediff "susfs4ksu/kernel_patches/$PATCH_FILE" > /tmp/susfs_rediffed.patch || true
+              if [ -s /tmp/susfs_rediffed.patch ]; then
+                PATCH_FILE=/tmp/susfs_rediffed.patch
+                echo "rediff produced usable patch"
+              fi
+            fi
+            patch -p1 --dry-run < "$PATCH_FILE" >/tmp/dry2.log 2>&1 || true
+            tail -20 /tmp/dry2.log
+          fi
+
+          # 正式应用，允许部分失败（后续人工/脚本处理 .rej）
+          patch -p1 < "$PATCH_FILE" || echo "::warning::some hunks failed, .rej files will be listed"
+          echo "--- .rej files ---"
+          find . -name '*.rej' -not -path './susfs4ksu/*' | head -30 || echo "none"
+
+      - name: Revert SUSFS changes inside KernelSU (known 5.4 conflict)
+        if: ${{ inputs.with_susfs }}
+        run: |
+          cd $GITHUB_WORKSPACE/kernel/KernelSU
+          # gist: SUSFS 补丁会误改 KernelSU 目录导致编译失败，必须还原
+          git status --short | head -20 || true
+          git checkout -- . 2>/dev/null || git stash -u 2>/dev/null || true
+          echo "--- KernelSU restored ---"
+          git status --short | head -5 || true
+
+      - name: Append device config
+        run: |
+          cd $GITHUB_WORKSPACE/kernel
+          CFG=arch/arm64/configs/vendor/haydn_QGKI.config
+          test -f "$CFG" || { echo "::error::$CFG not found"; exit 1; }
+          echo "" >> "$CFG"
+          cat $GITHUB_WORKSPACE/config/haydn_QGKI.config.append >> "$CFG"
+          echo "--- tail of $CFG ---"
+          tail -25 "$CFG"
+
+      - name: Build kernel
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE/kernel
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CC=$HOME/toolchain/prebuilt-clang/clang-r416183b/bin/clang
+          export LLVM=1
+          export PATH=$(dirname $CC):$PATH
+          echo "clang: $($CC --version | head -1 || echo missing)"
+
+          # 合并 gki_defconfig + vendor/haydn_QGKI.config
+          make ARCH=arm64 gki_defconfig
+          # 应用 fragment
+          ./scripts/kconfig/merge_config.sh -m .config \
+            arch/arm64/configs/vendor/haydn_QGKI.config || true
+          make ARCH=arm64 olddefconfig
+
+          echo "--- KSU/SUSFS config check ---"
+          grep -E 'CONFIG_KSU|CONFIG_SUSFS' .config | head -20 || echo "no KSU config!"
+
+          # 只编 Image（boot.img 用）
+          make ARCH=arm64 CC="$CC" LLVM=1 -j$(nproc --all) Image.gz || \
+          make ARCH=arm64 CC="$CC" LLVM=1 -j$(nproc --all) Image
+          ls -la arch/arm64/boot/
+
+      - name: Collect artifacts
+        run: |
+          cd $GITHUB_WORKSPACE
+          mkdir -p out
+          cp kernel/arch/arm64/boot/Image.gz out/ 2>/dev/null || true
+          cp kernel/arch/arm64/boot/Image out/ 2>/dev/null || true
+          cp kernel/.config out/config.txt 2>/dev/null || true
+          ls -la out/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: haydn-kernel-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30

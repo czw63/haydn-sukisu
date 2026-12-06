@@ -1,0 +1,34 @@
+# ============================================================
+# ReSukiSU / BakaSU kernel config for Redmi K40 Pro+ (haydn)
+# Kernel: 5.4.302-qgki  /  LineageOS 23.2 (Android 16)
+# ============================================================
+#
+# 依据:
+#   - haydn gist (ReSukiSU v4.1.0 + SuSFS v2.0.0 实机验证)
+#   - SukiSU-Ultra how-to-integrate: kernel 4.14~5.4 走 MANUAL_HOOK
+#
+# 5.4-qgki 无 kprobes 钩子路径可用, 必须用 manual hook。
+# 因此启用 builtin 分支的 MANUAL_HOOK 而非 KPROBES_HOOK。
+
+# --- KernelSU core ---
+CONFIG_KSU=y
+CONFIG_KSU_MANUAL_HOOK=y
+
+# --- Manual hook 自动插桩 (gist 作者 5.4 实测这三项必需) ---
+CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
+CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+
+# --- SUSFS (root 隐藏) ---
+CONFIG_KSU_SUSFS=y
+
+# --- SUSFS 子特性 (按 susfs4ksu 补丁默认开启) ---
+CONFIG_KSU_SUSFS_SUS_PATH=y
+CONFIG_KSU_SUSFS_SUS_MOUNT=y
+CONFIG_KSU_SUSFS_SUS_KSTAT=y
+CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+CONFIG_KSU_SUSFS_ENABLE_LOG=n
+CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+CONFIG_KSU_SUSFS_SUS_MAP=y
