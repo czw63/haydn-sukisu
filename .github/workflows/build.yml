@@ -264,22 +264,28 @@ jobs:
           free -h
           nproc
 
+          echo "=== add swap (runner has ~16G RAM, kernel build may exceed) ==="
+          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
           echo "=== compile ==="
-          # GitHub runner 只有约 16GB 内存，clang 编译 5.4 内核时单进程可能吃 2-3GB
-          # -j$(nproc) 会 OOM kill，必须限制并行数并关闭 LTO
-          JOBS=${BUILD_JOBS:-4}
+          JOBS=${BUILD_JOBS:-2}
           echo "building with -j$JOBS"
-          set -o pipefail
-          make -j"$JOBS" Image 2>&1 | tee /tmp/build.log | tail -60
-          RC=${PIPESTATUS[0]}
-          echo "make exit: $RC"
+          # 注意：不在这里 set -e，交给显式判断
+          make -j"$JOBS" Image > /tmp/build.log 2>&1
+          RC=$?
+          echo "make exit code: $RC"
           if [ "$RC" -ne 0 ]; then
-            echo "=== last 80 lines of build.log ==="
-            tail -80 /tmp/build.log
-            echo "=== first errors in build.log ==="
-            grep -nE "error:|Error [0-9]|No rule|fatal error" /tmp/build.log | head -30 || true
-            exit 1
+            echo "=== tail of build log ==="
+            tail -60 /tmp/build.log
+            echo "=== grep errors ==="
+            grep -nE "error:|Error [0-9]|No rule|fatal|Killed" /tmp/build.log | head -40 || echo "no explicit error line"
+            exit "$RC"
           fi
+          echo "=== build OK ==="
           ls -la arch/arm64/boot/Image
 
       - name: Inject kernel into your boot image
