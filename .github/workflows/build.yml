@@ -41,23 +41,32 @@ jobs:
             device-tree-compiler zip unzip curl ccache \
             patch patchutils gperf liblz4-tool
 
-      - name: Get AOSP clang toolchain
+      - name: Get clang toolchain
         run: |
           set -e
           cd $HOME
-          git clone --depth 1 \
+          # 不要 clone 整个 prebuilts 仓库（含数十个 clang 版本，几十 GB）
+          # 只取需要的单个版本：android-12 分支的 clang-r416183b（5.4 内核配套）
+          BRANCH=android-12.0.0_r1
+          VER=clang-r416183b
+          echo "fetching $VER from $BRANCH"
+
+          git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
             prebuilt-clang
-          echo "--- available clang ---"
-          ls -d $HOME/prebuilt-clang/clang-r* | head -20
-          CLANG_DIR=$(ls -d $HOME/prebuilt-clang/clang-r* | sort -V | tail -1)
-          echo "picked: $CLANG_DIR"
-          test -x "$CLANG_DIR/bin/clang" || { echo "::error::clang not at $CLANG_DIR"; exit 1; }
-          # lld must exist too
-          test -x "$CLANG_DIR/bin/ld.lld" || echo "::warning::ld.lld missing in $CLANG_DIR"
+          cd prebuilt-clang
+          git sparse-checkout set "$VER"
+          cd ..
+
+          CLANG_DIR=$HOME/prebuilt-clang/$VER
+          echo "--- contents ---"
+          ls "$CLANG_DIR/bin" | head -20
+          test -x "$CLANG_DIR/bin/clang" || { echo "::error::clang missing"; exit 1; }
+          test -x "$CLANG_DIR/bin/ld.lld" || { echo "::error::ld.lld missing"; exit 1; }
           echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
           echo "$CLANG_DIR/bin" >> $GITHUB_PATH
-          $CLANG_DIR/bin/clang --version | head -2
+          "$CLANG_DIR/bin/clang" --version | head -2
+          du -sh "$CLANG_DIR"
 
       - name: Clone kernel
         run: |
