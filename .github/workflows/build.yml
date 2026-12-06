@@ -126,13 +126,41 @@ jobs:
           git checkout -- . 2>/dev/null || true
           git status --short | head
 
-      - name: Append config
+      - name: Force manual hook (5.4 has no GKI tracepoints)
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE/kernel
+          K=KernelSU/kernel/Kconfig
+          test -f "$K" || { echo "::error::Kconfig not found"; exit 1; }
+
+          echo "=== before ==="
+          grep -A3 'prompt "KernelSU Hooking Method"' "$K"
+
+          # 5.4 内核没有 GKI tracepoint，默认值必须改成 MANUAL_HOOK，
+          # 否则 choice 块总会选中 default（TRACEPOINT），MANUAL_HOOK 被丢弃
+          sed -i '/prompt "KernelSU Hooking Method"/,/^config KSU_TRACEPOINT_HOOK/ {
+            s/^[[:space:]]*default KSU_TRACEPOINT_HOOK[[:space:]]*$/	default KSU_MANUAL_HOOK/
+          }' "$K"
+
+          echo "=== after ==="
+          grep -A3 'prompt "KernelSU Hooking Method"' "$K"
+
+          # 双重保险：TRACEPOINT 需要的 tracepoint 符号在 5.4 上不存在，
+          # 直接把它的 depends 改成不可能满足，强制只剩 MANUAL_HOOK
+          sed -i '/^config KSU_TRACEPOINT_HOOK$/,/^config KSU_MANUAL_HOOK$/ {
+            /^\s*bool "Tracepoint Syscall Redirect"/a\	depends on KSU_TRACEPOINT_AVAILABLE
+          }' "$K"
+          echo "=== tracepoint now gated ==="
+          grep -A5 '^config KSU_TRACEPOINT_HOOK' "$K"
+
+      - name: Append device config
         run: |
           set -e
           cd $GITHUB_WORKSPACE/kernel
           CFG=arch/arm64/configs/vendor/haydn_QGKI.config
           test -f "$CFG"
           cat $GITHUB_WORKSPACE/config/haydn_QGKI.config.append >> "$CFG"
+          echo "--- appended ---"
           tail -20 "$CFG"
 
       - name: Build kernel
