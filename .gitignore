@@ -6,3 +6,4 @@ nova/clean_boot.img
 nova/HoshinoNeko*.zip
 nova/SukiSU_Nova.apk
 *.png
+.work/

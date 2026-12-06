@@ -1,0 +1,3 @@
+# Unified diffs contain a leading space on context lines by design.
+*.patch text eol=lf -whitespace
+*.sh text eol=lf

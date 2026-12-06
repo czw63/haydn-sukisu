@@ -1,4 +1,7 @@
-name: Build haydn kernel (BakaSU + SUSFS)
+name: Build haydn kernel (BakaSU Manual Hook)
+
+permissions:
+  contents: read
 
 on:
   workflow_dispatch:
@@ -6,16 +9,11 @@ on:
       ksu_ref:
         description: 'BakaSU ref (branch/tag/commit)'
         required: false
-        default: 'main'
+        default: '8b98ae9133db451b18069e162fd888742f7d2dd3'
       kernel_branch:
-        description: 'LineageOS kernel branch'
+        description: 'LineageOS kernel ref (branch/tag/commit)'
         required: false
-        default: 'lineage-23.2'
-      with_susfs:
-        description: 'Enable SUSFS patch'
-        type: boolean
-        required: false
-        default: true
+        default: '7ede20c8692e0e0fc044754429e33cfd1d75c40d'
 
 jobs:
   build:
@@ -69,139 +67,36 @@ jobs:
           du -sh "$CLANG_DIR"
 
       - name: Clone kernel
+        env:
+          KERNEL_REF: ${{ inputs.kernel_branch }}
         run: |
-          git clone --depth 1 -b ${{ inputs.kernel_branch }} \
-            https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git kernel
-          cd kernel
-          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
-          echo "--- drivers exists ---"
-          ls -d drivers
+          git init kernel
+          git -C kernel fetch --depth 1 https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git "$KERNEL_REF"
+          git -C kernel switch --detach FETCH_HEAD
+          git -C kernel rev-parse HEAD
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' kernel/Makefile
 
       - name: Integrate BakaSU
+        env:
+          KSU_REF: ${{ inputs.ksu_ref }}
+        working-directory: kernel
         run: |
-          set -e
-          cd $GITHUB_WORKSPACE/kernel
-          # setup.sh expects to run from kernel root
-          curl -fsSL -o /tmp/ksu_setup.sh \
-            "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ inputs.ksu_ref }}/kernel/setup.sh"
-          head -3 /tmp/ksu_setup.sh
-          sh /tmp/ksu_setup.sh
-          echo "--- verify ---"
-          ls -l drivers/kernelsu
-          grep kernelsu drivers/Makefile
-          grep kernelsu drivers/Kconfig
+          git init KernelSU
+          git -C KernelSU fetch --depth 1 https://github.com/Baka-SU/BakaSU.git "$KSU_REF"
+          git -C KernelSU switch --detach FETCH_HEAD
+          git -C KernelSU rev-parse HEAD
+          test -f KernelSU/kernel/Kconfig
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 
-      - name: Apply SUSFS patch
-        if: ${{ inputs.with_susfs }}
-        run: |
-          set -e
-          cd $GITHUB_WORKSPACE/kernel
-          git clone --depth 1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || \
-          git clone --depth 1 https://gitlab.com/bcrtvkcs/susfs4ksu.git susfs4ksu
-          echo "--- patches ---"
-          ls susfs4ksu/kernel_patches/
-
-          PF=$(ls susfs4ksu/kernel_patches/ | grep -iE '5\.4' | head -1)
-          [ -z "$PF" ] && { echo "::error::no 5.4 patch"; exit 1; }
-          echo "patch: $PF"
-
-          cp susfs4ksu/kernel_patches/fs/* fs/ 2>/dev/null || true
-          cp susfs4ksu/kernel_patches/include/linux/* include/linux/ 2>/dev/null || true
-
-          # rediff if malformed
-          if ! patch -p1 --dry-run < "susfs4ksu/kernel_patches/$PF" >/tmp/d.log 2>&1; then
-            echo "::warning::dry-run failed, rediff"
-            rediff "susfs4ksu/kernel_patches/$PF" > /tmp/r.patch 2>/dev/null || true
-            [ -s /tmp/r.patch ] && PF=/tmp/r.patch
-          fi
-
-          patch -p1 < "$PF" || echo "::warning::some hunks rejected"
-          echo "--- rejects ---"
-          find . -name '*.rej' -not -path './susfs4ksu/*' | head -20 || echo none
-
-      - name: Revert SUSFS edits inside KernelSU
-        if: ${{ inputs.with_susfs }}
-        run: |
-          cd $GITHUB_WORKSPACE/kernel/KernelSU
-          git checkout -- . 2>/dev/null || true
-          git status --short | head
-
-      - name: Force manual hook (5.4 has no GKI tracepoints)
-        run: |
-          set -e
-          cd $GITHUB_WORKSPACE/kernel
-          K=KernelSU/kernel/Kconfig
-          test -f "$K" || { echo "::error::Kconfig not found"; exit 1; }
-
-          echo "=== original choice block ==="
-          sed -n '78,116p' "$K"
-
-          python3 - "$K" <<'PYEOF'
-          import re, sys
-          path = sys.argv[1]
-          src = open(path).read()
-
-          # ---- 修复 1: choice 的 default 改成 MANUAL_HOOK（5.4 无 tracepoint）----
-          src = src.replace('default KSU_TRACEPOINT_HOOK', 'default KSU_MANUAL_HOOK')
-
-          # ---- 修复 2: 把 KSU_SUSFS 从 choice 块里移出来 ----
-          # 原结构： choice ... config KSU_TRACEPOINT_HOOK ... config KSU_MANUAL_HOOK ...
-          #                  config KSU_SUSFS ... endchoice
-          # KSU_SUSFS 在 choice 内会导致它与 MANUAL_HOOK 互斥，必须移到 endchoice 之后
-          susfs_block = re.compile(
-              r'(config KSU_SUSFS\n(?:[ \t]+.*\n|\n)*?)(?=endchoice)',
-              re.MULTILINE)
-          m = susfs_block.search(src)
-          if m:
-              block = m.group(1)
-              src = src[:m.start()] + src[m.end():]
-              # 去掉可能残留的空行，把块插到 endchoice 之后
-              src = src.replace('endchoice\n',
-                                'endchoice\n\n' + block.rstrip() + '\n', 1)
-              print('[+] moved KSU_SUSFS out of choice block')
-          else:
-              print('[!] KSU_SUSFS block not found in expected position')
-
-          # ---- 修复 3: tracepoint 需要 GKI2，5.4 不可用时直接门控掉 ----
-          src = src.replace(
-              '\tbool "Tracepoint Syscall Redirect"\n',
-              '\tbool "Tracepoint Syscall Redirect"\n\t\tdepends on KSU_GKI2_AVAILABLE\n', 1)
-
-          open(path, 'w').write(src)
-          print('[+] Kconfig patched')
-          PYEOF
-
-          echo "=== patched choice block ==="
-          sed -n '78,125p' "$K"
-
-          echo "=== verify KSU_SUSFS outside choice ==="
-          python3 - "$K" <<'PYEOF'
-          import sys
-          src = open(sys.argv[1]).read()
-          ci = src.find('choice')
-          ce = src.find('endchoice', ci)
-          si = src.find('config KSU_SUSFS')
-          mi = src.find('config KSU_MANUAL_HOOK')
-          print(f'choice@{ci} endchoice@{ce} MANUAL_HOOK@{mi} SUSFS@{si}')
-          assert ci < ce, 'choice block malformed'
-          assert mi > ci and mi < ce, 'MANUAL_HOOK should stay in choice'
-          assert si > ce, 'SUSFS must be OUTSIDE choice (after endchoice)'
-          print('[OK] MANUAL_HOOK inside choice, SUSFS outside')
-          PYEOF
-
-      - name: Append device config
-        run: |
-          set -e
-          cd $GITHUB_WORKSPACE/kernel
-          CFG=arch/arm64/configs/vendor/haydn_QGKI.config
-          test -f "$CFG"
-          cat $GITHUB_WORKSPACE/config/haydn_QGKI.config.append >> "$CFG"
-          echo "--- appended ---"
-          tail -20 "$CFG"
+      - name: Apply BakaSU manual hooks
+        run: bash scripts/apply-manual-hooks.sh kernel
 
       - name: Build kernel
         shell: bash
         run: |
+          set +e
           exec 2>&1
           cd "$GITHUB_WORKSPACE/kernel" || exit 1
           export ARCH=arm64 SUBARCH=arm64
@@ -216,46 +111,39 @@ jobs:
           which clang ld.lld || fail "toolchain missing"
           clang --version | head -1
 
-          echo "########## STEP gki_defconfig ##########"
-          make -j4 gki_defconfig 2>&1 | tail -5
-          [ -f .config ] || fail "no .config after gki_defconfig"
-
-          echo "########## STEP merge fragment ##########"
-          CFG=arch/arm64/configs/vendor/haydn_QGKI.config
-          [ -f "$CFG" ] || fail "fragment missing: $CFG"
-          cat "$CFG" >> .config
+          # Match the config order from LineageOS's sm8350-common and haydn BoardConfig.
+          KCONFIG_DIR=arch/arm64/configs/vendor
+          export TARGET_PRODUCT=haydn
+          cp "$KCONFIG_DIR/lahaina-qgki_defconfig" .config || fail 'base config missing'
+          make -j1 olddefconfig 2>&1 | tail -10 || fail 'base olddefconfig failed'
+          for fragment in debugfs.config xiaomi_QGKI.config haydn_QGKI.config; do
+            cat "$KCONFIG_DIR/$fragment" >> .config || fail "cannot read $fragment"
+            make -j1 olddefconfig 2>&1 | tail -10 || fail "olddefconfig failed after $fragment"
+          done
+          cat "$GITHUB_WORKSPACE/config/haydn_QGKI.config.append" >> .config || fail 'cannot read BakaSU fragment'
 
           echo "########## STEP scripts/config ##########"
           SC=scripts/config
-          [ -x "$SC" ] || { make -j4 scripts >/dev/null 2>&1 || true; }
-          [ -x "$SC" ] || fail "scripts/config not built"
-          $SC --file .config --disable KSU_TRACEPOINT_HOOK
-          $SC --file .config --enable KSU
-          $SC --file .config --enable KSU_MANUAL_HOOK
-          $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
-          $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
-          $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
-          $SC --file .config --enable KSU_SUSFS
-          # 第三方补丁（SUSFS）会产生 unused-function 等 warning，
-          # 内核 Makefile 里是 `ifdef CONFIG_CC_WERROR` 才加 -Werror，
-          # 所以必须关 CONFIG_CC_WERROR（不是 CONFIG_WERROR）
-          $SC --file .config --disable CC_WERROR
+          [ -x "$SC" ] || fail 'scripts/config missing'
+          $SC --file .config --disable KSU_TRACEPOINT_HOOK --enable KSU \
+              --enable KSU_MANUAL_HOOK --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
+              --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+              --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
+              --disable KSU_SUSFS --disable CC_WERROR || fail 'scripts/config failed'
 
           echo "########## STEP olddefconfig ##########"
-          make -j4 olddefconfig 2>&1 | tail -10
-          [ -f .config ] || fail "no .config after olddefconfig"
+          make -j1 olddefconfig 2>&1 | tail -10 || fail 'olddefconfig failed'
+          [ -f .config ] || fail 'no .config after olddefconfig'
 
-          echo "########## STEP verify config ##########"
-          for sym in CONFIG_KSU CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_SUSFS; do
-            grep -q "^${sym}=y" .config && echo "OK   ${sym}" || fail "${sym} disabled"
+          echo '########## STEP verify config ##########'
+          for sym in KSU KSU_MANUAL_HOOK KALLSYMS_ALL COMPAT \
+                     KSU_MANUAL_HOOK_AUTO_INPUT_HOOK KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+                     KSU_MANUAL_HOOK_AUTO_INITRC_HOOK; do
+            grep -qx "CONFIG_${sym}=y" .config || fail "CONFIG_${sym} disabled"
           done
-          # 确认 -Werror 真的关了
-          if grep -q '^CONFIG_CC_WERROR=y' .config; then
-            echo "::warning::CC_WERROR still on, forcing off again"
-            $SC --file .config --disable CC_WERROR
-            make -j4 olddefconfig 2>&1 | tail -5
-          fi
-          grep -q '^CONFIG_CC_WERROR=y' .config && fail "CC_WERROR still enabled" || echo "OK   CC_WERROR disabled"
+          for sym in KSU_SUSFS KSU_TRACEPOINT_HOOK CC_WERROR; do
+            if grep -Eq "^CONFIG_${sym}=[ym]$" .config; then fail "CONFIG_${sym} enabled"; fi
+          done
 
           echo "########## STEP memory ##########"
           free -h || true
@@ -265,10 +153,7 @@ jobs:
           echo "########## STEP build Image (serial -j1, OOM-safe) ##########"
           # 之前 -j2 会被 OOM killer 静默杀掉（日志无 error 行，make 后无任何输出）
           # 15GB runner 跑带 KSU+SUSFS 的 5.4 内核，-j1 最稳
-          #
-          # SUSFS 补丁改 binder.c 后会留下未使用的函数，内核默认 -Werror 直接报错：
-          #   drivers/android/binder.c: unused function 'binder_ioctl_freeze' [-Werror]
-          # 用 WERROR=0 关闭，避免第三方补丁的 warning 变成硬错误
+          # Preserve the make status so the failure diagnostics below can run.
           set -o pipefail
           make -j1 WERROR=0 Image 2>&1 | tee /tmp/build.log | tail -100
           RC=${PIPESTATUS[0]}
@@ -291,37 +176,21 @@ jobs:
           echo "########## SUCCESS ##########"
           ls -la arch/arm64/boot/Image || fail "Image not produced"
 
-      - name: Inject kernel into your boot image
+      - name: Stage build artifacts
         run: |
-          set -e
-          cd $GITHUB_WORKSPACE
           mkdir -p out
-          cp kernel/arch/arm64/boot/Image.gz out/Image.gz
-          cp kernel/arch/arm64/boot/Image out/Image 2>/dev/null || true
+          cp kernel/arch/arm64/boot/Image out/Image
           cp kernel/.config out/config.txt
-
-          # 如果有 base boot（用户提供），直接注入
-          if [ -f "boot_base.img" ]; then
-            echo "=== injecting into boot_base.img ==="
-            wget -q https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk -O /tmp/magisk.apk || true
-            unzip -o -q /tmp/magisk.apk lib/x86_64/libmagiskboot.so -d /tmp/mb 2>/dev/null || true
-            MB=$(find /tmp/mb -name 'libmagiskboot.so' | head -1)
-            chmod +x "$MB" 2>/dev/null || true
-            mkdir -p work && cd work
-            cp ../boot_base.img boot.img
-            "$MB" unpack boot.img || true
-            if [ -f kernel ]; then
-              cp ../out/Image.gz kernel 2>/dev/null || cp ../out/Image kernel
-              "$MB" repack boot.img ../out/boot_new.img || true
-            fi
-          fi
-
-          ls -la out/
+          {
+            printf 'kernel='; git -C kernel rev-parse HEAD
+            printf 'bakasu='; git -C kernel/KernelSU rev-parse HEAD
+          } > out/sources.txt
+          (cd out && sha256sum Image config.txt sources.txt > SHA256SUMS)
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
           name: haydn-bakasu-${{ github.run_number }}
           path: out/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30
