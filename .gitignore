@@ -1,1 +1,8 @@
+# 大文件/产物不上传
+*.img
+nova/ak3/Image
+nova/ak3/tools/*
+nova/clean_boot.img
+nova/HoshinoNeko*.zip
+nova/SukiSU_Nova.apk
 *.png

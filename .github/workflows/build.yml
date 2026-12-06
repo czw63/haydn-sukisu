@@ -1,16 +1,12 @@
-name: Build haydn kernel with ReSukiSU + SUSFS
+name: Build haydn kernel (BakaSU + SUSFS)
 
 on:
   workflow_dispatch:
     inputs:
       ksu_ref:
-        description: 'ReSukiSU/BakaSU ref (branch/tag/commit)'
+        description: 'BakaSU ref (branch/tag/commit)'
         required: false
         default: 'main'
-      susfs_ref:
-        description: 'susfs4ksu ref (tag/branch)'
-        required: false
-        default: 'master'
       kernel_branch:
         description: 'LineageOS kernel branch'
         required: false
@@ -24,136 +20,106 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
 
     steps:
-      - name: Checkout build scripts
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: Free disk
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk \
-                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc "$AGENT_TOOLSDIRECTORY" \
+                      /usr/local/lib/android/sdk/ndk /usr/local/share/boost || true
           df -h /
 
-      - name: Install build dependencies
+      - name: Install deps
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
             lz4 zstd cpio rsync git python3 python-is-python3 \
             device-tree-compiler zip unzip curl ccache \
-            patch patchutils gperf liblz4-tool android-sdk-libsparse-utils
+            patch patchutils gperf liblz4-tool
 
-      - name: Install Android NDK / clang toolchain
+      - name: Get AOSP clang toolchain
         run: |
-          mkdir -p $HOME/toolchain
-          cd $HOME/toolchain
-          # AOSP prebuilt clang for android12-5.4 era kernels
-          git clone --depth 1 -b main \
+          set -e
+          cd $HOME
+          # clang r416183b = Android 12 / 5.4 era, matches build.config
+          git clone --depth 1 \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
-            prebuilt-clang || true
-          ls prebuilt-clang | head
+            prebuilt-clang
+          ls prebuilt-clang | grep clang-r | head
+          CLANG_DIR=$(ls -d $HOME/prebuilt-clang/clang-r* | tail -1)
+          echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
+          $CLANG_DIR/bin/clang --version | head -2
 
-      - name: Clone kernel source
+      - name: Clone kernel
         run: |
-          cd $GITHUB_WORKSPACE
           git clone --depth 1 -b ${{ inputs.kernel_branch }} \
             https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git kernel
           cd kernel
-          git log -1 --format='%H %s'
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
+          echo "--- drivers exists ---"
+          ls -d drivers
 
-      - name: Verify kernel version matches device (5.4.302)
+      - name: Integrate BakaSU
         run: |
+          set -e
           cd $GITHUB_WORKSPACE/kernel
-          V=$(make -s kernelversion 2>/dev/null || echo "?")
-          echo "kernelversion: $V"
-          case "$V" in
-            5.4.302*) echo "OK: matches device 5.4.302-qgki" ;;
-            *) echo "::warning::kernel version $V differs from device 5.4.302" ;;
-          esac
+          # setup.sh expects to run from kernel root
+          curl -fsSL -o /tmp/ksu_setup.sh \
+            "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ inputs.ksu_ref }}/kernel/setup.sh"
+          head -3 /tmp/ksu_setup.sh
+          sh /tmp/ksu_setup.sh
+          echo "--- verify ---"
+          ls -l drivers/kernelsu
+          grep kernelsu drivers/Makefile
+          grep kernelsu drivers/Kconfig
 
-      - name: Integrate ReSukiSU / BakaSU
-        run: |
-          cd $GITHUB_WORKSPACE/kernel
-          # 官方 setup.sh 会 clone 到 ./KernelSU 并接入 Kbuild/Kconfig
-          if curl -fsSL -o /tmp/ksu-setup.sh \
-              "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/${{ inputs.ksu_ref }}/kernel/setup.sh"; then
-            echo "using ReSukiSU setup.sh"
-            bash /tmp/ksu-setup.sh
-          elif curl -fsSL -o /tmp/ksu-setup.sh \
-              "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ inputs.ksu_ref }}/kernel/setup.sh"; then
-            echo "using BakaSU setup.sh"
-            bash /tmp/ksu-setup.sh
-          else
-            echo "::error::cannot fetch setup.sh"
-            exit 1
-          fi
-          echo "--- KernelSU dir ---"
-          ls KernelSU | head
-
-      - name: Apply SUSFS patch (with malformed-patch fix)
+      - name: Apply SUSFS patch
         if: ${{ inputs.with_susfs }}
         run: |
           set -e
           cd $GITHUB_WORKSPACE/kernel
-          git clone --depth 1 "https://gitlab.com/simonpunk/susfs4ksu.git" susfs4ksu \
-            || git clone --depth 1 "https://gitlab.com/bcrtvkcs/susfs4ksu.git" susfs4ksu
-          echo "--- available patches ---"
-          ls susfs4ksu/kernel_patches/ | head -20
+          git clone --depth 1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || \
+          git clone --depth 1 https://gitlab.com/bcrtvkcs/susfs4ksu.git susfs4ksu
+          echo "--- patches ---"
+          ls susfs4ksu/kernel_patches/
 
-          # 5.4 专用补丁
-          PATCH_FILE=$(ls susfs4ksu/kernel_patches/ | grep -iE '5\.4' | head -1 || true)
-          if [ -z "$PATCH_FILE" ]; then
-            echo "::error::no 5.4 patch found"
-            ls susfs4ksu/kernel_patches/
-            exit 1
-          fi
-          echo "using patch: $PATCH_FILE"
+          PF=$(ls susfs4ksu/kernel_patches/ | grep -iE '5\.4' | head -1)
+          [ -z "$PF" ] && { echo "::error::no 5.4 patch"; exit 1; }
+          echo "patch: $PF"
 
-          # 先补 fs/ 和 include/linux/ 的文件（gist 做法）
           cp susfs4ksu/kernel_patches/fs/* fs/ 2>/dev/null || true
           cp susfs4ksu/kernel_patches/include/linux/* include/linux/ 2>/dev/null || true
 
-          # dry-run 探测是否 malformed
-          if ! patch -p1 --dry-run < "susfs4ksu/kernel_patches/$PATCH_FILE" >/tmp/dry.log 2>&1; then
-            echo "::warning::dry-run failed, attempting rediff fix"
-            if command -v rediff >/dev/null; then
-              rediff "susfs4ksu/kernel_patches/$PATCH_FILE" > /tmp/susfs_rediffed.patch || true
-              if [ -s /tmp/susfs_rediffed.patch ]; then
-                PATCH_FILE=/tmp/susfs_rediffed.patch
-                echo "rediff produced usable patch"
-              fi
-            fi
-            patch -p1 --dry-run < "$PATCH_FILE" >/tmp/dry2.log 2>&1 || true
-            tail -20 /tmp/dry2.log
+          # rediff if malformed
+          if ! patch -p1 --dry-run < "susfs4ksu/kernel_patches/$PF" >/tmp/d.log 2>&1; then
+            echo "::warning::dry-run failed, rediff"
+            rediff "susfs4ksu/kernel_patches/$PF" > /tmp/r.patch 2>/dev/null || true
+            [ -s /tmp/r.patch ] && PF=/tmp/r.patch
           fi
 
-          # 正式应用，允许部分失败（后续人工/脚本处理 .rej）
-          patch -p1 < "$PATCH_FILE" || echo "::warning::some hunks failed, .rej files will be listed"
-          echo "--- .rej files ---"
-          find . -name '*.rej' -not -path './susfs4ksu/*' | head -30 || echo "none"
+          patch -p1 < "$PF" || echo "::warning::some hunks rejected"
+          echo "--- rejects ---"
+          find . -name '*.rej' -not -path './susfs4ksu/*' | head -20 || echo none
 
-      - name: Revert SUSFS changes inside KernelSU (known 5.4 conflict)
+      - name: Revert SUSFS edits inside KernelSU
         if: ${{ inputs.with_susfs }}
         run: |
           cd $GITHUB_WORKSPACE/kernel/KernelSU
-          # gist: SUSFS 补丁会误改 KernelSU 目录导致编译失败，必须还原
-          git status --short | head -20 || true
-          git checkout -- . 2>/dev/null || git stash -u 2>/dev/null || true
-          echo "--- KernelSU restored ---"
-          git status --short | head -5 || true
+          git checkout -- . 2>/dev/null || true
+          git status --short | head
 
-      - name: Append device config
+      - name: Append config
         run: |
+          set -e
           cd $GITHUB_WORKSPACE/kernel
           CFG=arch/arm64/configs/vendor/haydn_QGKI.config
-          test -f "$CFG" || { echo "::error::$CFG not found"; exit 1; }
-          echo "" >> "$CFG"
+          test -f "$CFG"
           cat $GITHUB_WORKSPACE/config/haydn_QGKI.config.append >> "$CFG"
-          echo "--- tail of $CFG ---"
-          tail -25 "$CFG"
+          tail -20 "$CFG"
 
       - name: Build kernel
         run: |
@@ -161,39 +127,56 @@ jobs:
           cd $GITHUB_WORKSPACE/kernel
           export ARCH=arm64
           export SUBARCH=arm64
-          export CC=$HOME/toolchain/prebuilt-clang/clang-r416183b/bin/clang
+          export PATH=$CLANG_DIR/bin:$PATH
+          export CC=clang
           export LLVM=1
-          export PATH=$(dirname $CC):$PATH
-          echo "clang: $($CC --version | head -1 || echo missing)"
+          export LLVM_IAS=1
 
-          # 合并 gki_defconfig + vendor/haydn_QGKI.config
-          make ARCH=arm64 gki_defconfig
-          # 应用 fragment
+          # 1. base defconfig
+          make -j$(nproc) gki_defconfig
+          # 2. merge vendor fragment
           ./scripts/kconfig/merge_config.sh -m .config \
-            arch/arm64/configs/vendor/haydn_QGKI.config || true
-          make ARCH=arm64 olddefconfig
+            arch/arm64/configs/vendor/haydn_QGKI.config
+          make -j$(nproc) olddefconfig
 
-          echo "--- KSU/SUSFS config check ---"
-          grep -E 'CONFIG_KSU|CONFIG_SUSFS' .config | head -20 || echo "no KSU config!"
+          echo "--- KSU/SUSFS config ---"
+          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS' .config | head -20
 
-          # 只编 Image（boot.img 用）
-          make ARCH=arm64 CC="$CC" LLVM=1 -j$(nproc --all) Image.gz || \
-          make ARCH=arm64 CC="$CC" LLVM=1 -j$(nproc --all) Image
-          ls -la arch/arm64/boot/
+          # 3. build
+          make -j$(nproc) Image.gz 2>&1 | tail -30
+          ls -la arch/arm64/boot/Image* arch/arm64/boot/dts/vendor 2>/dev/null | head
 
-      - name: Collect artifacts
+      - name: Inject kernel into your boot image
         run: |
+          set -e
           cd $GITHUB_WORKSPACE
           mkdir -p out
-          cp kernel/arch/arm64/boot/Image.gz out/ 2>/dev/null || true
-          cp kernel/arch/arm64/boot/Image out/ 2>/dev/null || true
-          cp kernel/.config out/config.txt 2>/dev/null || true
+          cp kernel/arch/arm64/boot/Image.gz out/Image.gz
+          cp kernel/arch/arm64/boot/Image out/Image 2>/dev/null || true
+          cp kernel/.config out/config.txt
+
+          # 如果有 base boot（用户提供），直接注入
+          if [ -f "boot_base.img" ]; then
+            echo "=== injecting into boot_base.img ==="
+            wget -q https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk -O /tmp/magisk.apk || true
+            unzip -o -q /tmp/magisk.apk lib/x86_64/libmagiskboot.so -d /tmp/mb 2>/dev/null || true
+            MB=$(find /tmp/mb -name 'libmagiskboot.so' | head -1)
+            chmod +x "$MB" 2>/dev/null || true
+            mkdir -p work && cd work
+            cp ../boot_base.img boot.img
+            "$MB" unpack boot.img || true
+            if [ -f kernel ]; then
+              cp ../out/Image.gz kernel 2>/dev/null || cp ../out/Image kernel
+              "$MB" repack boot.img ../out/boot_new.img || true
+            fi
+          fi
+
           ls -la out/
 
-      - name: Upload artifacts
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: haydn-kernel-${{ github.run_number }}
+          name: haydn-bakasu-${{ github.run_number }}
           path: out/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
