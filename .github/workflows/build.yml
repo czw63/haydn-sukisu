@@ -1,19 +1,10 @@
-name: Build haydn kernel (BakaSU Manual Hook)
+name: Build stock haydn ABI reference (LineageOS 23.2)
 
 permissions:
   contents: read
 
 on:
   workflow_dispatch:
-    inputs:
-      ksu_ref:
-        description: 'BakaSU ref (branch/tag/commit)'
-        required: false
-        default: '8b98ae9133db451b18069e162fd888742f7d2dd3'
-      kernel_branch:
-        description: 'LineageOS kernel ref (branch/tag/commit)'
-        required: false
-        default: '7ede20c8692e0e0fc044754429e33cfd1d75c40d'
 
 jobs:
   build:
@@ -23,12 +14,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Free disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc "$AGENT_TOOLSDIRECTORY" \
-                      /usr/local/lib/android/sdk/ndk /usr/local/share/boost || true
-          df -h /
 
       - name: Install deps
         run: |
@@ -70,134 +55,36 @@ jobs:
 
       - name: Clone kernel
         env:
-          KERNEL_REF: ${{ inputs.kernel_branch }}
+          KERNEL_REF: 7ede20c8692e0e0fc044754429e33cfd1d75c40d
         run: |
           git init kernel
           git -C kernel fetch --depth 1 https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git "$KERNEL_REF"
           git -C kernel switch --detach FETCH_HEAD
-          git -C kernel rev-parse HEAD
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_REF"
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' kernel/Makefile
 
-      - name: Integrate BakaSU
-        env:
-          KSU_REF: ${{ inputs.ksu_ref }}
-        working-directory: kernel
-        run: |
-          git init KernelSU
-          git -C KernelSU fetch --depth 1 https://github.com/Baka-SU/BakaSU.git "$KSU_REF"
-          git -C KernelSU switch --detach FETCH_HEAD
-          git -C KernelSU rev-parse HEAD
-          test -f KernelSU/kernel/Kconfig
-          ln -s ../KernelSU/kernel drivers/kernelsu
-          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-
-      - name: Apply BakaSU manual hooks
-        run: bash scripts/apply-manual-hooks.sh kernel
-
-      - name: Build kernel
+      - name: Build exact stock configuration and export module ABI
         shell: bash
         run: |
-          set +e
-          exec 2>&1
-          cd "$GITHUB_WORKSPACE/kernel" || exit 1
-          export ARCH=arm64 SUBARCH=arm64
-          export PATH="$CLANG_DIR/bin:$PATH"
-          export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
-          export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
-          export LLVM=1 LLVM_IAS=1
-
-          fail() { echo "::error::$*"; exit 1; }
-
-          echo "########## STEP toolchain ##########"
-          which clang ld.lld || fail "toolchain missing"
-          clang --version | head -1
-
-          # Match the config order from LineageOS's sm8350-common and haydn BoardConfig.
-          KCONFIG_DIR=arch/arm64/configs/vendor
-          # LineageOS uses O=; Kbuild then supplies per-source include paths for trace headers.
-          BUILD_OUT="$GITHUB_WORKSPACE/kernel-out"
+          mkdir -p kernel-out out
+          cp config/stock-haydn-23.2-20261201.config kernel-out/.config
           export TARGET_PRODUCT=haydn
-          mkdir -p "$BUILD_OUT" || fail 'cannot create kernel output directory'
-          cp "$KCONFIG_DIR/lahaina-qgki_defconfig" "$BUILD_OUT/.config" || fail 'base config missing'
-          make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail 'base olddefconfig failed'
-          for fragment in debugfs.config xiaomi_QGKI.config haydn_QGKI.config; do
-            cat "$KCONFIG_DIR/$fragment" >> "$BUILD_OUT/.config" || fail "cannot read $fragment"
-            make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail "olddefconfig failed after $fragment"
-          done
-          cat "$GITHUB_WORKSPACE/config/haydn_QGKI.config.append" >> "$BUILD_OUT/.config" || fail 'cannot read BakaSU fragment'
-
-          echo "########## STEP scripts/config ##########"
-          SC=scripts/config
-          [ -x "$SC" ] || fail 'scripts/config missing'
-          $SC --file "$BUILD_OUT/.config" --disable KSU_TRACEPOINT_HOOK --enable KSU \
-              --enable KSU_MANUAL_HOOK --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
-              --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
-              --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
-              --disable KSU_SUSFS --disable CC_WERROR || fail 'scripts/config failed'
-
-          echo "########## STEP olddefconfig ##########"
-          make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail 'olddefconfig failed'
-          [ -f "$BUILD_OUT/.config" ] || fail 'no .config after olddefconfig'
-
-          echo '########## STEP verify config ##########'
-          for sym in KSU KSU_MANUAL_HOOK KALLSYMS_ALL COMPAT \
-                     KSU_MANUAL_HOOK_AUTO_INPUT_HOOK KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
-                     KSU_MANUAL_HOOK_AUTO_INITRC_HOOK; do
-            grep -qx "CONFIG_${sym}=y" "$BUILD_OUT/.config" || fail "CONFIG_${sym} disabled"
-          done
-          for sym in KSU_SUSFS KSU_TRACEPOINT_HOOK CC_WERROR; do
-            if grep -Eq "^CONFIG_${sym}=[ym]$" "$BUILD_OUT/.config"; then fail "CONFIG_${sym} enabled"; fi
-          done
-
-          echo "########## STEP memory ##########"
-          free -h || true
-          echo "--- cgroup limits ---"
-          cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo "n/a"
-
-          echo "########## STEP build Image (serial -j1, OOM-safe) ##########"
-          # 之前 -j2 会被 OOM killer 静默杀掉（日志无 error 行，make 后无任何输出）
-          # 15GB runner 跑带 KSU+SUSFS 的 5.4 内核，-j1 最稳
-          # Preserve the make status so the failure diagnostics below can run.
-          set -o pipefail
-          make O="$BUILD_OUT" -j1 WERROR=0 Image 2>&1 | tee /tmp/build.log | tail -100
-          RC=${PIPESTATUS[0]}
-          echo "###########################"
-          echo "### make exit: $RC"
-          echo "###########################"
-
-          if [ "$RC" -ne 0 ]; then
-            echo "########## FAILURE DETAIL ##########"
-            echo "--- explicit error lines ---"
-            grep -nE "error:|Error [0-9]|fatal|Killed|undefined reference|No rule" /tmp/build.log | head -40 \
-              || echo "(none)"
-            echo "--- last 100 lines ---"
-            tail -100 /tmp/build.log
-            echo "--- dmesg oom check ---"
-            dmesg 2>/dev/null | tail -30 || echo "(dmesg unavailable)"
-            exit "$RC"
-          fi
-
-          echo "########## SUCCESS ##########"
-          test -s "$BUILD_OUT/arch/arm64/boot/Image" || fail 'Image not produced'
-
-      - name: Stage build artifacts
-        run: |
-          mkdir -p out
-          cp kernel-out/arch/arm64/boot/Image out/Image
+          build=(make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j1)
+          "${build[@]}" olddefconfig 2>&1 | tee out/build.log
           cp kernel-out/.config out/config.txt
-          {
-            printf 'kernel='; git -C kernel rev-parse HEAD
-            printf 'bakasu='; git -C kernel/KernelSU rev-parse HEAD
-            printf 'clang_tree='; git -C "$HOME/prebuilt-clang" rev-parse HEAD
-            printf 'clang='; "$CLANG_DIR/bin/clang" --version | awk 'NR == 1 { print }'
-          } > out/sources.txt
-          (cd out && sha256sum Image config.txt sources.txt > SHA256SUMS)
+          python3 scripts/check-stock-config.py config/stock-haydn-23.2-20261201.config out/config.txt
+          "${build[@]}" Image modules 2>&1 | tee -a out/build.log
+          test -s kernel-out/Module.symvers
+          cp kernel-out/Module.symvers kernel-out/modules.builtin out/
+          cat "$RUNNER_TEMP/clang-version.txt" > out/clang-version.txt
+          git -C kernel rev-parse HEAD > out/kernel-commit.txt
+          (cd out && sha256sum Module.symvers modules.builtin config.txt clang-version.txt kernel-commit.txt build.log > SHA256SUMS)
 
-      - name: Upload
+      - name: Upload ABI evidence only
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: haydn-bakasu-${{ github.run_number }}
+          name: haydn-stock-abi-${{ github.run_id }}
           path: out/
-          if-no-files-found: error
-          retention-days: 30
+          if-no-files-found: warn
+          retention-days: 14
