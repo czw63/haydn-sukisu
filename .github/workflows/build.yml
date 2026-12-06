@@ -1,203 +1,69 @@
-name: Build haydn kernel (BakaSU Manual Hook)
+name: Reproduce haydn BakaSU SUSFS reference (Android 14 base)
+
+on:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-on:
-  workflow_dispatch:
-    inputs:
-      ksu_ref:
-        description: 'BakaSU ref (branch/tag/commit)'
-        required: false
-        default: '8b98ae9133db451b18069e162fd888742f7d2dd3'
-      kernel_branch:
-        description: 'LineageOS kernel ref (branch/tag/commit)'
-        required: false
-        default: '7ede20c8692e0e0fc044754429e33cfd1d75c40d'
-
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      KERNEL_SHA: 16f4195a9b417fcb0f8319aea8bed1601ef304e5
+      BAKASU_SHA: 239e1e8871b8fcd51a6e5b3002e0ba522fdd99fb
+      LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang%2Bllvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04.tar.xz
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Free disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc "$AGENT_TOOLSDIRECTORY" \
-                      /usr/local/lib/android/sdk/ndk /usr/local/share/boost || true
-          df -h /
-
-      - name: Install deps
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            build-essential bc bison flex libssl-dev libelf-dev \
-            lz4 zstd cpio rsync git python3 python-is-python3 \
-            device-tree-compiler zip unzip curl ccache \
-            patch patchutils gperf liblz4-tool
-
-      - name: Get clang toolchain
-        run: |
-          set -e
-          cd $HOME
-          # Match the stock 23.2 boot image's embedded compiler ID.
-          BRANCH=android-16.0.0_r4
-          VER=clang-r563880c
-          echo "fetching $VER from $BRANCH"
-
-          git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
-            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
-            prebuilt-clang
-          cd prebuilt-clang
-          test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
-          git sparse-checkout set "$VER"
-          cd ..
-
-          CLANG_DIR=$HOME/prebuilt-clang/$VER
-          echo "--- contents ---"
-          ls "$CLANG_DIR/bin" | head -20
-          test -x "$CLANG_DIR/bin/clang" || { echo "::error::clang missing"; exit 1; }
-          test -x "$CLANG_DIR/bin/ld.lld" || { echo "::error::ld.lld missing"; exit 1; }
-          echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
-          echo "$CLANG_DIR/bin" >> $GITHUB_PATH
-          "$CLANG_DIR/bin/clang" --version > "$RUNNER_TEMP/clang-version.txt"
-          grep -F 'Android (14054515,' "$RUNNER_TEMP/clang-version.txt"
-          grep -F '5e96669f06077099aa41290cdb4c5e6fa0f59349' "$RUNNER_TEMP/clang-version.txt"
-          du -sh "$CLANG_DIR"
-
-      - name: Clone kernel
-        env:
-          KERNEL_REF: ${{ inputs.kernel_branch }}
+      - name: Fetch fixed kernel and BakaSU source
         run: |
           git init kernel
-          git -C kernel fetch --depth 1 https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git "$KERNEL_REF"
+          git -C kernel fetch --depth 1 https://github.com/luanmuc/haydn-kernel-bakasu.git "$KERNEL_SHA"
           git -C kernel switch --detach FETCH_HEAD
-          git -C kernel rev-parse HEAD
-          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' kernel/Makefile
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_SHA"
+          test "$(git -C kernel rev-parse HEAD:KernelSU)" = "$BAKASU_SHA"
+          git -C kernel submodule update --init -- KernelSU
+          test "$(git -C kernel/KernelSU rev-parse HEAD)" = "$BAKASU_SHA"
+          test "$(git -C kernel/KernelSU rev-parse --is-shallow-repository)" = false
 
-      - name: Integrate BakaSU
-        env:
-          KSU_REF: ${{ inputs.ksu_ref }}
-        working-directory: kernel
+      - name: Install host dependencies
         run: |
-          git init KernelSU
-          git -C KernelSU fetch --depth 1 https://github.com/Baka-SU/BakaSU.git "$KSU_REF"
-          git -C KernelSU switch --detach FETCH_HEAD
-          git -C KernelSU rev-parse HEAD
-          test -f KernelSU/kernel/Kconfig
-          ln -s ../KernelSU/kernel drivers/kernelsu
-          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev cpio libtinfo5 libncurses5
+          df -h "$RUNNER_TEMP"
 
-      - name: Apply BakaSU manual hooks
-        run: bash scripts/apply-manual-hooks.sh kernel
+      - name: Set up upstream LLVM release
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm" out
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/llvm.tar.xz" "$LLVM_URL"
+          sha256sum "$RUNNER_TEMP/llvm.tar.xz" | awk '{print $1 "  llvm.tar.xz"}' > out/llvm-download.sha256
+          tar -xf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP/llvm" --strip-components=1
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/llvm/bin/clang" --version > out/clang-version.txt
+          "$RUNNER_TEMP/llvm/bin/ld.lld" --version > out/lld-version.txt
+          grep -F 'clang version 18.1.8' out/clang-version.txt
+          grep -F 'LLD 18.1.8' out/lld-version.txt
 
-      - name: Build kernel
+      - name: Build reference Image without changing kernel sources
         shell: bash
         run: |
-          set +e
-          exec 2>&1
-          cd "$GITHUB_WORKSPACE/kernel" || exit 1
-          export ARCH=arm64 SUBARCH=arm64
-          export PATH="$CLANG_DIR/bin:$PATH"
-          export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
-          export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
-          export LLVM=1 LLVM_IAS=1
-
-          fail() { echo "::error::$*"; exit 1; }
-
-          echo "########## STEP toolchain ##########"
-          which clang ld.lld || fail "toolchain missing"
-          clang --version | head -1
-
-          # Match the config order from LineageOS's sm8350-common and haydn BoardConfig.
-          KCONFIG_DIR=arch/arm64/configs/vendor
-          # LineageOS uses O=; Kbuild then supplies per-source include paths for trace headers.
-          BUILD_OUT="$GITHUB_WORKSPACE/kernel-out"
-          export TARGET_PRODUCT=haydn
-          mkdir -p "$BUILD_OUT" || fail 'cannot create kernel output directory'
-          cp "$KCONFIG_DIR/lahaina-qgki_defconfig" "$BUILD_OUT/.config" || fail 'base config missing'
-          make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail 'base olddefconfig failed'
-          for fragment in debugfs.config xiaomi_QGKI.config haydn_QGKI.config; do
-            cat "$KCONFIG_DIR/$fragment" >> "$BUILD_OUT/.config" || fail "cannot read $fragment"
-            make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail "olddefconfig failed after $fragment"
-          done
-          cat "$GITHUB_WORKSPACE/config/haydn_QGKI.config.append" >> "$BUILD_OUT/.config" || fail 'cannot read BakaSU fragment'
-
-          echo "########## STEP scripts/config ##########"
-          SC=scripts/config
-          [ -x "$SC" ] || fail 'scripts/config missing'
-          $SC --file "$BUILD_OUT/.config" --disable KSU_TRACEPOINT_HOOK --enable KSU \
-              --enable KSU_MANUAL_HOOK --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
-              --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
-              --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
-              --disable KSU_SUSFS --disable CC_WERROR || fail 'scripts/config failed'
-
-          echo "########## STEP olddefconfig ##########"
-          make O="$BUILD_OUT" -j1 olddefconfig 2>&1 | tail -10 || fail 'olddefconfig failed'
-          [ -f "$BUILD_OUT/.config" ] || fail 'no .config after olddefconfig'
-
-          echo '########## STEP verify config ##########'
-          for sym in KSU KSU_MANUAL_HOOK KALLSYMS_ALL COMPAT \
-                     KSU_MANUAL_HOOK_AUTO_INPUT_HOOK KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
-                     KSU_MANUAL_HOOK_AUTO_INITRC_HOOK; do
-            grep -qx "CONFIG_${sym}=y" "$BUILD_OUT/.config" || fail "CONFIG_${sym} disabled"
-          done
-          for sym in KSU_SUSFS KSU_TRACEPOINT_HOOK CC_WERROR; do
-            if grep -Eq "^CONFIG_${sym}=[ym]$" "$BUILD_OUT/.config"; then fail "CONFIG_${sym} enabled"; fi
-          done
-
-          echo "########## STEP memory ##########"
-          free -h || true
-          echo "--- cgroup limits ---"
-          cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo "n/a"
-
-          echo "########## STEP build Image (serial -j1, OOM-safe) ##########"
-          # 之前 -j2 会被 OOM killer 静默杀掉（日志无 error 行，make 后无任何输出）
-          # 15GB runner 跑带 KSU+SUSFS 的 5.4 内核，-j1 最稳
-          # Preserve the make status so the failure diagnostics below can run.
           set -o pipefail
-          make O="$BUILD_OUT" -j1 WERROR=0 Image 2>&1 | tee /tmp/build.log | tail -100
-          RC=${PIPESTATUS[0]}
-          echo "###########################"
-          echo "### make exit: $RC"
-          echo "###########################"
-
-          if [ "$RC" -ne 0 ]; then
-            echo "########## FAILURE DETAIL ##########"
-            echo "--- explicit error lines ---"
-            grep -nE "error:|Error [0-9]|fatal|Killed|undefined reference|No rule" /tmp/build.log | head -40 \
-              || echo "(none)"
-            echo "--- last 100 lines ---"
-            tail -100 /tmp/build.log
-            echo "--- dmesg oom check ---"
-            dmesg 2>/dev/null | tail -30 || echo "(dmesg unavailable)"
-            exit "$RC"
-          fi
-
-          echo "########## SUCCESS ##########"
-          test -s "$BUILD_OUT/arch/arm64/boot/Image" || fail 'Image not produced'
-
-      - name: Stage build artifacts
-        run: |
-          mkdir -p out
-          cp kernel-out/arch/arm64/boot/Image out/Image
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j2 haydn_defconfig
           cp kernel-out/.config out/config.txt
-          {
-            printf 'kernel='; git -C kernel rev-parse HEAD
-            printf 'bakasu='; git -C kernel/KernelSU rev-parse HEAD
-            printf 'clang_tree='; git -C "$HOME/prebuilt-clang" rev-parse HEAD
-            printf 'clang='; "$CLANG_DIR/bin/clang" --version | awk 'NR == 1 { print }'
-          } > out/sources.txt
-          (cd out && sha256sum Image config.txt sources.txt > SHA256SUMS)
+          grep -qx 'CONFIG_KSU=y' out/config.txt
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/config.txt
+          make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j2 Image 2>&1 | tee out/build.log
+          cp kernel-out/arch/arm64/boot/Image out/Image
+          python3 -c 'from pathlib import Path; f = Path("out/Image").open("rb"); assert f.read(64)[56:60] == b"ARM\x64"'
+          grep -m1 -F 'SUSFS_VERSION:' out/build.log
+          printf 'kernel=%s\nbakasu=%s\nllvm_url=%s\nbase=HoshinoNeko/MiYume (Android 14 target; not the LineageOS 23.2 kernel)\n' "$KERNEL_SHA" "$BAKASU_SHA" "$LLVM_URL" > out/sources.txt
+          (cd out && sha256sum Image config.txt sources.txt clang-version.txt lld-version.txt llvm-download.sha256 build.log > SHA256SUMS)
 
-      - name: Upload
+      - name: Upload Image and build evidence (no installer)
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: haydn-bakasu-${{ github.run_number }}
+          name: haydn-susfs-reference-${{ github.run_id }}
           path: out/
-          if-no-files-found: error
-          retention-days: 30
+          if-no-files-found: warn
+          retention-days: 14
