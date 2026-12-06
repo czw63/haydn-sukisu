@@ -264,12 +264,23 @@ jobs:
           free -h
           nproc
 
-          echo "=== add swap (runner has ~16G RAM, kernel build may exceed) ==="
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          echo "=== add swap ==="
           free -h
+          SWAPF=/mnt/kbuild_swap
+          if swapon --show | grep -q .; then
+            echo "swap already active:"; swapon --show
+          else
+            sudo rm -f "$SWAPF" 2>/dev/null || true
+            sudo dd if=/dev/zero of="$SWAPF" bs=1M count=8192 status=none \
+              || echo "::warning::dd failed, continuing without new swap"
+            if [ -f "$SWAPF" ]; then
+              sudo chmod 600 "$SWAPF"
+              sudo mkswap "$SWAPF" >/dev/null 2>&1 || true
+              sudo swapon "$SWAPF" 2>/dev/null || echo "::warning::swapon failed"
+            fi
+          fi
+          free -h
+          swapon --show || true
 
           echo "=== compile ==="
           JOBS=${BUILD_JOBS:-2}
