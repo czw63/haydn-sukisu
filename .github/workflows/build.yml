@@ -236,6 +236,9 @@ jobs:
           $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
           $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
           $SC --file .config --enable KSU_SUSFS
+          # 第三方补丁（SUSFS）会产生 unused-function 等 warning，
+          # 内核默认 -Werror 会把它们变成编译错误，必须关掉
+          $SC --file .config --disable WERROR
 
           echo "########## STEP olddefconfig ##########"
           make -j4 olddefconfig 2>&1 | tail -10
@@ -254,8 +257,12 @@ jobs:
           echo "########## STEP build Image (serial -j1, OOM-safe) ##########"
           # 之前 -j2 会被 OOM killer 静默杀掉（日志无 error 行，make 后无任何输出）
           # 15GB runner 跑带 KSU+SUSFS 的 5.4 内核，-j1 最稳
+          #
+          # SUSFS 补丁改 binder.c 后会留下未使用的函数，内核默认 -Werror 直接报错：
+          #   drivers/android/binder.c: unused function 'binder_ioctl_freeze' [-Werror]
+          # 用 WERROR=0 关闭，避免第三方补丁的 warning 变成硬错误
           set -o pipefail
-          make -j1 Image 2>&1 | tee /tmp/build.log | tail -100
+          make -j1 WERROR=0 Image 2>&1 | tee /tmp/build.log | tail -100
           RC=${PIPESTATUS[0]}
           echo "###########################"
           echo "### make exit: $RC"
