@@ -188,35 +188,36 @@ jobs:
           echo "=== defconfig ==="
           make -j$(nproc) gki_defconfig
 
-          # fragment 直接 cat 进 .config（merge_config.sh 在 5.4 有时丢符号）
-          cat arch/arm64/configs/vendor/haydn_QGKI.config >> .config
-
-          # 解析依赖，但不要覆盖我们显式打开的关键项
-          make -j$(nproc) olddefconfig
-
-          # olddefconfig 可能因互斥把 MANUAL_HOOK 关掉 —— 强制回写后 olddefconfig 一次
           CFG=arch/arm64/configs/vendor/haydn_QGKI.config
-          for i in 1 2 3; do
-            cat "$CFG" >> .config
-            make -j$(nproc) olddefconfig
-            if grep -q '^CONFIG_KSU_MANUAL_HOOK=y' .config; then
-              echo "MANUAL_HOOK enabled on pass $i"
-              break
-            fi
-            echo "pass $i: MANUAL_HOOK still off, retrying"
-          done
+          cat "$CFG" >> .config
+
+          # 用 scripts/config 精确设置 choice 块，避免重复写入造成冲突
+          SC=scripts/config
+          # 先显式关闭 tracepoint（choice 只能有一个）
+          $SC --file .config --disable KSU_TRACEPOINT_HOOK
+          $SC --file .config --enable KSU
+          $SC --file .config --enable KSU_MANUAL_HOOK
+          $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
+          $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
+          $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
+          $SC --file .config --enable KSU_SUSFS
+
+          echo "=== after scripts/config ==="
+          grep -E 'CONFIG_KSU_MANUAL_HOOK|CONFIG_KSU_TRACEPOINT' .config | head
+
+          # 只跑一次 olddefconfig，之后不再覆盖
+          make -j$(nproc) olddefconfig
 
           echo "=== KSU/SUSFS config (final) ==="
           grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS' .config | head -30
 
           echo "=== assert critical symbols ==="
-          for sym in CONFIG_KSU CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_SUSFS; do
-            if grep -q "^${sym}=y" .config; then echo "OK  $sym"; else echo "FAIL $sym"; fi
-          done
-          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' .config || {
-            echo "::error::MANUAL_HOOK not enabled — KSU cannot build on 5.4"
-            exit 1
-          }
+          grep -q '^CONFIG_KSU=y' .config && echo "OK  CONFIG_KSU" || {
+            echo "::error::KSU off"; exit 1; }
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' .config && echo "OK  CONFIG_KSU_MANUAL_HOOK" || {
+            echo "::error::MANUAL_HOOK off — cannot build"; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS=y' .config && echo "OK  CONFIG_KSU_SUSFS" || {
+            echo "::warning::SUSFS off"}
 
           echo "=== compile ==="
           make -j$(nproc) Image 2>&1 | tail -50
