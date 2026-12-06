@@ -248,19 +248,28 @@ jobs:
 
           echo "########## STEP memory ##########"
           free -h || true
+          echo "--- cgroup limits ---"
+          cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo "n/a"
 
-          echo "########## STEP build Image (serial, low memory) ##########"
+          echo "########## STEP build Image (serial -j1, OOM-safe) ##########"
+          # 之前 -j2 会被 OOM killer 静默杀掉（日志无 error 行，make 后无任何输出）
+          # 15GB runner 跑带 KSU+SUSFS 的 5.4 内核，-j1 最稳
           set -o pipefail
-          make -j2 Image 2>&1 | tee /tmp/build.log | tail -80
+          make -j1 Image 2>&1 | tee /tmp/build.log | tail -100
           RC=${PIPESTATUS[0]}
+          echo "###########################"
           echo "### make exit: $RC"
+          echo "###########################"
 
           if [ "$RC" -ne 0 ]; then
             echo "########## FAILURE DETAIL ##########"
+            echo "--- explicit error lines ---"
             grep -nE "error:|Error [0-9]|fatal|Killed|undefined reference|No rule" /tmp/build.log | head -40 \
-              || echo "(no matching error line)"
-            echo "########## last 80 lines ##########"
-            tail -80 /tmp/build.log
+              || echo "(none)"
+            echo "--- last 100 lines ---"
+            tail -100 /tmp/build.log
+            echo "--- dmesg oom check ---"
+            dmesg 2>/dev/null | tail -30 || echo "(dmesg unavailable)"
             exit "$RC"
           fi
 
