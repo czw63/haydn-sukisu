@@ -237,8 +237,9 @@ jobs:
           $SC --file .config --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
           $SC --file .config --enable KSU_SUSFS
           # 第三方补丁（SUSFS）会产生 unused-function 等 warning，
-          # 内核默认 -Werror 会把它们变成编译错误，必须关掉
-          $SC --file .config --disable WERROR
+          # 内核 Makefile 里是 `ifdef CONFIG_CC_WERROR` 才加 -Werror，
+          # 所以必须关 CONFIG_CC_WERROR（不是 CONFIG_WERROR）
+          $SC --file .config --disable CC_WERROR
 
           echo "########## STEP olddefconfig ##########"
           make -j4 olddefconfig 2>&1 | tail -10
@@ -248,6 +249,13 @@ jobs:
           for sym in CONFIG_KSU CONFIG_KSU_MANUAL_HOOK CONFIG_KSU_SUSFS; do
             grep -q "^${sym}=y" .config && echo "OK   ${sym}" || fail "${sym} disabled"
           done
+          # 确认 -Werror 真的关了
+          if grep -q '^CONFIG_CC_WERROR=y' .config; then
+            echo "::warning::CC_WERROR still on, forcing off again"
+            $SC --file .config --disable CC_WERROR
+            make -j4 olddefconfig 2>&1 | tail -5
+          fi
+          grep -q '^CONFIG_CC_WERROR=y' .config && fail "CC_WERROR still enabled" || echo "OK   CC_WERROR disabled"
 
           echo "########## STEP memory ##########"
           free -h || true
