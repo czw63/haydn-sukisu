@@ -1,4 +1,4 @@
-name: Build stock haydn ABI reference (LineageOS 23.2)
+name: Build haydn SUSFS candidate (LineageOS 23.2)
 
 permissions:
   contents: read
@@ -63,28 +63,50 @@ jobs:
           test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_REF"
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' kernel/Makefile
 
-      - name: Build exact stock configuration and export module ABI
+      - name: Integrate fixed BakaSU and reviewed source patch
+        shell: bash
+        run: |
+          git clone --no-checkout https://github.com/Baka-SU/BakaSU.git kernel/KernelSU
+          git -C kernel/KernelSU switch --detach 516d3e87fbc986ccefdde2c2765f1700612441a9
+          test "$(git -C kernel/KernelSU rev-parse HEAD)" = 516d3e87fbc986ccefdde2c2765f1700612441a9
+          patch="$GITHUB_WORKSPACE/patches/los23-susfs.patch"
+          git -C kernel apply --check "$patch"
+          git -C kernel apply "$patch"
+          git -C kernel apply --reverse --check "$patch"
+          test -L kernel/drivers/kernelsu
+          test -f kernel/drivers/kernelsu/Kconfig
+
+      - name: Build candidate and export module ABI
         shell: bash
         run: |
           mkdir -p kernel-out out
           cp config/stock-haydn-23.2-20261201.config kernel-out/.config
+          kernel/scripts/config --file kernel-out/.config \
+            --enable KSU --enable KSU_SUSFS --disable KSU_MANUAL_HOOK --disable KSU_TRACEPOINT_HOOK
           export TARGET_PRODUCT=haydn
           build=(make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j1)
           "${build[@]}" olddefconfig 2>&1 | tee out/build.log
           cp kernel-out/.config out/config.txt
-          python3 scripts/check-stock-config.py config/stock-haydn-23.2-20261201.config out/config.txt
+          python3 scripts/check-stock-config.py config/stock-haydn-23.2-20261201.config out/config.txt --allow-ksu
+          grep -qx 'CONFIG_KSU=y' out/config.txt
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/config.txt
+          ! grep -Eq '^CONFIG_KSU_(MANUAL_HOOK|TRACEPOINT_HOOK)=y$' out/config.txt
           "${build[@]}" Image modules 2>&1 | tee -a out/build.log
           test -s kernel-out/Module.symvers
+          test -s kernel-out/arch/arm64/boot/Image
+          cp kernel-out/arch/arm64/boot/Image out/Image
+          git -C kernel/KernelSU rev-parse HEAD > out/bakasu-commit.txt
+          sha256sum patches/los23-susfs.patch > out/patch.sha256
           cp kernel-out/Module.symvers kernel-out/modules.builtin out/
           cat "$RUNNER_TEMP/clang-version.txt" > out/clang-version.txt
           git -C kernel rev-parse HEAD > out/kernel-commit.txt
-          (cd out && sha256sum Module.symvers modules.builtin config.txt clang-version.txt kernel-commit.txt build.log > SHA256SUMS)
+          (cd out && sha256sum Image Module.symvers modules.builtin config.txt clang-version.txt kernel-commit.txt bakasu-commit.txt patch.sha256 build.log > SHA256SUMS)
 
-      - name: Upload ABI evidence only
+      - name: Upload candidate Image and ABI evidence (not a boot image)
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: haydn-stock-abi-${{ github.run_id }}
+          name: haydn-los23-susfs-candidate-${{ github.run_id }}
           path: out/
           if-no-files-found: warn
           retention-days: 14

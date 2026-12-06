@@ -17,6 +17,8 @@ def parse(path):
 
 expected, actual = map(parse, sys.argv[1:3])
 metadata = {'CONFIG_BUILD_SALT'}
+if sys.argv[3:] == ['--allow-ksu']:
+    metadata |= {key for key in actual if key == 'CONFIG_KSU' or key.startswith('CONFIG_KSU_')}
 changes = [key for key in sorted(expected.keys() | actual.keys())
            if key not in metadata and expected.get(key, 'n') != actual.get(key, 'n')]
 for key in changes:
