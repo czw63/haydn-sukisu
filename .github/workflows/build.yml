@@ -1,4 +1,4 @@
-name: Build haydn SUSFS candidate (LineageOS 23.2)
+name: Build haydn SUSFS candidate (LineageOS 24.0)
 
 permissions:
   contents: read
@@ -29,15 +29,15 @@ jobs:
           set -e
           cd $HOME
           # Match the stock 23.2 boot image's embedded compiler ID.
-          BRANCH=android-16.0.0_r4
-          VER=clang-r563880c
+          BRANCH=android-17.0.0_r1
+          VER=clang-r596125
           echo "fetching $VER from $BRANCH"
 
           git clone --depth 1 -b "$BRANCH" --filter=blob:none --sparse \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
             prebuilt-clang
           cd prebuilt-clang
-          test "$(git rev-parse HEAD)" = 9916fb51ccb914d62d35ad9a7b9b21d2ef046928
+          test "$(git rev-parse HEAD)" = 29182889399818f97baa65ea238c80e8117981eb
           git sparse-checkout set "$VER"
           cd ..
 
@@ -49,13 +49,13 @@ jobs:
           echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
           echo "$CLANG_DIR/bin" >> $GITHUB_PATH
           "$CLANG_DIR/bin/clang" --version > "$RUNNER_TEMP/clang-version.txt"
-          grep -F 'Android (14054515,' "$RUNNER_TEMP/clang-version.txt"
-          grep -F '5e96669f06077099aa41290cdb4c5e6fa0f59349' "$RUNNER_TEMP/clang-version.txt"
+          grep -F 'Android (15071444,' "$RUNNER_TEMP/clang-version.txt"
+          grep -F 'de03d430485c884861198b25459851f429cbdbad' "$RUNNER_TEMP/clang-version.txt"
           du -sh "$CLANG_DIR"
 
       - name: Clone kernel
         env:
-          KERNEL_REF: 7ede20c8692e0e0fc044754429e33cfd1d75c40d
+          KERNEL_REF: b9686a44f5ebd02ed771295695d4c92179e57c31
         run: |
           git init kernel
           git -C kernel fetch --depth 1 https://github.com/LineageOS/android_kernel_xiaomi_sm8350.git "$KERNEL_REF"
@@ -69,7 +69,7 @@ jobs:
           git clone --no-checkout https://github.com/Baka-SU/BakaSU.git kernel/KernelSU
           git -C kernel/KernelSU switch --detach 516d3e87fbc986ccefdde2c2765f1700612441a9
           test "$(git -C kernel/KernelSU rev-parse HEAD)" = 516d3e87fbc986ccefdde2c2765f1700612441a9
-          patch="$GITHUB_WORKSPACE/patches/los23-susfs.patch"
+          patch="$GITHUB_WORKSPACE/patches/los24-susfs.patch"
           git -C kernel apply --check "$patch"
           git -C kernel apply "$patch"
           git -C kernel apply --reverse --check "$patch"
@@ -80,14 +80,14 @@ jobs:
         shell: bash
         run: |
           mkdir -p kernel-out out
-          cp config/stock-haydn-23.2-20261201.config kernel-out/.config
+          cp config/stock-haydn-24.0-20261213.config kernel-out/.config
           kernel/scripts/config --file kernel-out/.config \
             --enable KSU --enable KSU_SUSFS --disable KSU_MANUAL_HOOK --disable KSU_TRACEPOINT_HOOK
           export TARGET_PRODUCT=haydn
           build=(make -C kernel O="$GITHUB_WORKSPACE/kernel-out" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j1)
           "${build[@]}" olddefconfig 2>&1 | tee out/build.log
           cp kernel-out/.config out/config.txt
-          python3 scripts/check-stock-config.py config/stock-haydn-23.2-20261201.config out/config.txt --allow-ksu
+          python3 scripts/check-stock-config.py config/stock-haydn-24.0-20261213.config out/config.txt --allow-ksu
           grep -qx 'CONFIG_KSU=y' out/config.txt
           grep -qx 'CONFIG_KSU_SUSFS=y' out/config.txt
           ! grep -Eq '^CONFIG_KSU_(MANUAL_HOOK|TRACEPOINT_HOOK)=y$' out/config.txt
@@ -96,7 +96,7 @@ jobs:
           test -s kernel-out/arch/arm64/boot/Image
           cp kernel-out/arch/arm64/boot/Image out/Image
           git -C kernel/KernelSU rev-parse HEAD > out/bakasu-commit.txt
-          sha256sum patches/los23-susfs.patch > out/patch.sha256
+          sha256sum patches/los24-susfs.patch > out/patch.sha256
           cp kernel-out/Module.symvers kernel-out/modules.builtin out/
           cat "$RUNNER_TEMP/clang-version.txt" > out/clang-version.txt
           git -C kernel rev-parse HEAD > out/kernel-commit.txt
@@ -106,7 +106,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: haydn-los23-susfs-candidate-${{ github.run_id }}
+          name: haydn-los24-susfs-candidate-${{ github.run_id }}
           path: out/
           if-no-files-found: warn
           retention-days: 14
